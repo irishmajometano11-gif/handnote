@@ -237,7 +237,7 @@ export default function CompositionMode({
 
       lastEventRef.current = gestureEvent;
       setRecording(true);
-      setMessage("Recording active. Perform a hand gesture.");
+      setMessage("Recording active.");
     }
   }
 
@@ -254,7 +254,7 @@ export default function CompositionMode({
     updateMelody([]);
     setCurrentCompositionId(null);
     setCompositionName("");
-    setMessage("Composition cleared. Saved compositions are unchanged.");
+    setMessage("Composition cleared.");
   }
 
   function persistCompositions(compositions: SavedComposition[]) {
