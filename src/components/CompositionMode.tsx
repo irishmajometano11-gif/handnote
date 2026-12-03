@@ -118,7 +118,7 @@ export default function CompositionMode({
     }
   }
 
-  // Stop playback and recording when leaving Composition Mode.
+  
   useEffect(() => {
     if (!active) {
       lastEventRef.current = gestureEvent;
@@ -135,7 +135,7 @@ export default function CompositionMode({
     }
   }, [active, gestureEvent]);
 
-  // Record one note per newly accepted gesture event.
+  
   useEffect(() => {
     if (!active) {
       lastEventRef.current = gestureEvent;
@@ -410,38 +410,15 @@ export default function CompositionMode({
   return (
     <section className="composition-panel">
             <div className="composition-header">
-        <div>
-          <h2>Composition Mode</h2>
-          <p>Create your own melody using hand gestures.</p>
-        </div>
+  <h2>Composition Mode</h2>
 
-        {recording && (
-          <span className="composition-badge">● Recording</span>
-        )}
-      </div>
-
-      {/* Recording */}
-      <div className="composition-recording">
-        <div>
-          <span className="composition-label">
-            GESTURE RECORDING
-          </span>
-          <p>
-            {recording
-              ? "Perform gestures to add musical notes."
-              : "Start recording to capture hand gestures."}
-          </p>
-        </div>
-
-        <button
-          className={`composition-record-button ${
-            recording ? "recording" : ""
-          }`}
-          onClick={toggleRecording}
-        >
-          {recording ? "■ Stop Recording" : "● Start Recording"}
-        </button>
-      </div>
+  <button
+    className={`composition-record-button ${recording ? "recording" : ""}`}
+    onClick={toggleRecording}
+  >
+    {recording ? "■ Stop Recording" : "● Start Recording"}
+  </button>
+</div>
 
       {/* Melody timeline */}
       <div className="composition-timeline">
@@ -454,9 +431,6 @@ export default function CompositionMode({
           <div className="composition-empty">
             <span>♫</span>
             <p>No notes recorded yet.</p>
-            <small>
-              Perform hand gestures to build a melody.
-            </small>
           </div>
         ) : (
           <div className="composition-notes">
@@ -475,7 +449,7 @@ export default function CompositionMode({
         )}
       </div>
 
-      {/* Tempo */}
+      {}
       <div className="composition-tempo">
         <div className="composition-section-heading">
           <h3>Playback Tempo</h3>
@@ -485,7 +459,7 @@ export default function CompositionMode({
         <input
           type="range"
           min="60"
-          max="500"
+          max="1000"
           step="5"
           value={tempo}
           onChange={(event) =>
@@ -496,11 +470,11 @@ export default function CompositionMode({
 
         <div className="composition-tempo-labels">
           <span>Slow · 60 BPM</span>
-          <span>Fast · 500 BPM</span>
+          <span>Fast · 1000 BPM</span>
         </div>
       </div>
 
-      {/* Playback */}
+      {}
       <div className="composition-controls">
         <button
           onClick={startPlayback}
@@ -524,7 +498,7 @@ export default function CompositionMode({
         </button>
       </div>
 
-      {/* Editing */}
+      {}
       <div className="composition-edit-controls">
         <button
           onClick={undoNote}
@@ -569,7 +543,7 @@ export default function CompositionMode({
 
         {currentCompositionId && (
           <p className="composition-save-hint">
-            Saving updates the currently loaded composition.
+            Saving updates.
           </p>
         )}
 
@@ -624,7 +598,7 @@ export default function CompositionMode({
                     Load
                   </button>
 
-                  {/* NEW: DOWNLOAD SAVED COMPOSITION */}
+                  {}
                   <button
                     type="button"
                     onClick={() =>

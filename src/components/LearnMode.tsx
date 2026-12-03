@@ -9,17 +9,6 @@ type LearnModeProps = {
   onTargetChange: (note: NoteId) => void;
 };
 
-const gestureInstructions: Record<NoteId, string> = {
-  do: "Raise only your index finger.",
-  re: "Raise your index and middle fingers.",
-  mi: "Raise your index, middle, and ring fingers.",
-  fa: "Raise your index, middle, ring, and pinky fingers.",
-  sol: "Extend your thumb and pinky while keeping the other fingers folded (Shaka gesture).",
-  la: "Raise your thumb, index, and pinky fingers while keeping your middle and ring fingers folded.",
-  ti: "Raise your middle, ring, and pinky fingers.",
-  highDo: "Raise only your pinky finger.",
-};
-
 export default function LearnMode({
   onTargetChange,
 }: LearnModeProps) {
@@ -37,10 +26,6 @@ export default function LearnMode({
     <section className="learning-panel">
       <div className="learning-header">
         <h2>Learn Mode</h2>
-        <p>
-          Select a musical note and perform its hand
-          gesture in front of the webcam.
-        </p>
       </div>
 
       {/* Note selection */}
@@ -76,12 +61,6 @@ export default function LearnMode({
           <h4>Hand Gesture Guide</h4>
 
           <HandGestureGuide note={selectedNote} />
-        </div>
-
-        {/* Instructions */}
-        <div className="gesture-instructions">
-          <h4>How to Perform This Gesture</h4>
-          <p>{gestureInstructions[selectedNote]}</p>
         </div>
 
         {/* Sound */}

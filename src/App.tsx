@@ -142,10 +142,6 @@ export default function App() {
 
             <div>
               <h1>HandNote</h1>
-
-              {!isLanding && (
-                <p>Gesture-Based Music Learning</p>
-              )}
             </div>
           </button>
 
@@ -296,7 +292,7 @@ export default function App() {
               >
                 <span>
                   {detectedNote === null
-                    ? "⏳ Waiting for gesture"
+                    ? " Waiting for gesture"
                     : isCorrect
                       ? "✓ Correct gesture!"
                       : `↻ Try again — ${

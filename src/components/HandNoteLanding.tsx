@@ -39,7 +39,7 @@ export default function HomePage({
       <div className="home-starting-kit">
         <strong>GEAR UP</strong>
         <span> 🔴 A webcam</span>
-        <span>💡 A Good Lightning</span>
+        <span>💡 A Good Lighting</span>
         <span>💭 A little curiosity</span>
       </div>
 
@@ -111,10 +111,6 @@ export default function HomePage({
                 {NOTES[selectedNote].name} ·{" "}
                 {NOTES[selectedNote].frequency} Hz
               </p>
-
-              <div className="home-sound-wave">
-                ▏▍▏▌▏▍▏
-              </div>
             </div>
           </div>
 
@@ -134,10 +130,6 @@ export default function HomePage({
               </button>
             ))}
           </div>
-
-          <p className="home-preview-caption">
-            ♪ Move with intention. Listen with curiosity. Learn through play.
-          </p>
         </div>
       </main>
     </div>

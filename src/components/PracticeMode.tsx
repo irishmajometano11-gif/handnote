@@ -170,10 +170,9 @@ export default function PracticeMode({
       <div className="practice-header">
         <div>
           <h2>Practice Mode</h2>
-          <p>Improve your musical note recognition skills.</p>
         </div>
 
-        <span className="practice-label">Interactive</span>
+        
       </div>
 
       {/* Exercise selection */}
@@ -238,8 +237,6 @@ export default function PracticeMode({
             </span>
 
             <h3>{NOTES[target].name}</h3>
-
-            <p>Perform this hand gesture in front of the webcam.</p>
           </div>
 
           {/* Sequence progress */}

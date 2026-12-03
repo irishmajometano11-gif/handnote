@@ -193,11 +193,11 @@ export default function HandTracker({
             error.name === "NotAllowedError"
           ) {
             setErrorMessage(
-              "Camera access is required for gesture recognition. Allow camera access in your browser's site settings, then refresh the page."
+              "Allow camera access in your browser settings, then refresh the page."
             );
           } else {
             setErrorMessage(
-              "Hand tracking could not be started. Check your webcam, then refresh the page."
+              "Unable to start hand tracking. Check your webcam and refresh the page."
             );
           }
         }
