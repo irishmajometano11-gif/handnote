@@ -1483,3 +1483,6 @@ button:disabled {
   justify-content: space-between;
   align-items: center;
 }
+.play-note-button {
+  margin-top: 16px;
+}
