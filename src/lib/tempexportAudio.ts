@@ -1,154 +1,189 @@
-
+import {
+  PIANO,
+  noteFrequency,
+  partialEnvelope,
+  partialsFor,
+  type PlayedNote,
+} from "./audio";
 import { NOTES, type NoteId } from "./notes";
 
-// Frequencies for the eight HandNote notes
-const NOTE_FREQUENCIES: Record<string, number> = {
-  do: 261.63,
-  re: 293.66,
-  mi: 329.63,
-  fa: 349.23,
-  sol: 392.0,
-  la: 440.0,
-  ti: 493.88,
-  highDo: 523.25,
+export type CompositionStep = {
+  notes: PlayedNote[]; // notes played together
+  beats: number; // how long the step lasts
 };
 
-export async function exportCompositionWav(
-  melody: NoteId[],
-  tempo: number,
-  filename = "HandNote-Composition.wav"
-): Promise<void> {
-  if (melody.length === 0) {
-    throw new Error("No notes available to export.");
-  }
+// Every exported file is exactly 10 minutes long
+export const EXPORT_SECONDS = 10 * 60;
 
-  if (!Number.isFinite(tempo) || tempo <= 0) {
-    throw new Error("Invalid playback tempo.");
-  }
+// 22.05 kHz keeps the 10-minute file around 25 MB
+const SAMPLE_RATE = 22050;
 
-  const sampleRate = 44100;
-  const beatDuration = 60 / tempo;
-  const totalDuration = melody.length * beatDuration + 0.3;
+const BLOCK = 16; // envelope is calculated every 16 samples (faster)
 
-  const audioContext = new OfflineAudioContext(
-    1,
-    Math.ceil(totalDuration * sampleRate),
-    sampleRate
+// One piano-style note, same sound as live playback
+function addPianoNote(
+  data: Float32Array,
+  frequency: number,
+  startSample: number,
+  seconds: number
+) {
+  const length = Math.min(
+    Math.round((seconds + 0.02) * SAMPLE_RATE),
+    data.length - startSample
   );
 
-  melody.forEach((note, index) => {
-    const frequency = NOTE_FREQUENCIES[note];
+  if (length <= 0) return;
 
-    if (!Number.isFinite(frequency) || frequency <= 0) {
-      console.error("Unknown HandNote note:", note);
-      console.log("Available note IDs:", Object.keys(NOTES));
+  const release = PIANO.release;
 
-      throw new Error(`Unknown musical note: ${note}`);
+  for (const p of partialsFor(frequency)) {
+    const w = (2 * Math.PI * p.freq) / SAMPLE_RATE;
+
+    let envPrev = partialEnvelope(0, p.amp, p.decay);
+
+    for (let i = 0; i < length; i += BLOCK) {
+      const envNext = partialEnvelope(
+        (i + BLOCK) / SAMPLE_RATE,
+        p.amp,
+        p.decay
+      );
+
+      const end = Math.min(i + BLOCK, length);
+
+      for (let j = i; j < end; j++) {
+        const t = j / SAMPLE_RATE;
+
+        let fade = 1;
+        if (t >= seconds) fade = 0;
+        else if (t > seconds - release) fade = (seconds - t) / release;
+
+        const env = envPrev + (envNext - envPrev) * ((j - i) / BLOCK);
+
+        data[startSample + j] +=
+          Math.sin(w * j) * env * PIANO.level * fade;
+      }
+
+      envPrev = envNext;
     }
+  }
+}
 
-    const oscillator = audioContext.createOscillator();
-    const gain = audioContext.createGain();
-
-    const startTime = index * beatDuration;
-    const noteDuration = Math.min(beatDuration * 0.85, 0.6);
-    const endTime = startTime + noteDuration;
-
-    const attackDuration = Math.min(
-      0.01,
-      noteDuration / 3
-    );
-
-    const releaseDuration = Math.min(
-      0.06,
-      noteDuration / 3
-    );
-
-    oscillator.type = "sine";
-    oscillator.frequency.setValueAtTime(
-      frequency,
-      startTime
-    );
-
-    oscillator.connect(gain);
-    gain.connect(audioContext.destination);
-
-    gain.gain.setValueAtTime(0, startTime);
-
-    gain.gain.linearRampToValueAtTime(
-      0.3,
-      startTime + attackDuration
-    );
-
-    gain.gain.setValueAtTime(
-      0.3,
-      endTime - releaseDuration
-    );
-
-    gain.gain.linearRampToValueAtTime(
-      0,
-      endTime
-    );
-
-    oscillator.start(startTime);
-    oscillator.stop(endTime);
-  });
-
-  const renderedBuffer = await audioContext.startRendering();
-  const samples = renderedBuffer.getChannelData(0);
-
-  // Convert audio samples into 16-bit PCM WAV
+function encodeWav(samples: Float32Array, scale: number): Blob {
   const buffer = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(buffer);
 
-  function writeString(offset: number, value: string) {
-    for (let i = 0; i < value.length; i++) {
-      view.setUint8(offset + i, value.charCodeAt(i));
+  const writeText = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i++) {
+      view.setUint8(offset + i, text.charCodeAt(i));
+    }
+  };
+
+  writeText(0, "RIFF");
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeText(8, "WAVE");
+  writeText(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, SAMPLE_RATE, true);
+  view.setUint32(28, SAMPLE_RATE * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeText(36, "data");
+  view.setUint32(40, samples.length * 2, true);
+
+  const pcm = new Int16Array(buffer, 44, samples.length);
+
+  for (let i = 0; i < samples.length; i++) {
+    const value = Math.max(-1, Math.min(1, samples[i] * scale));
+    pcm[i] = value < 0 ? value * 0x8000 : value * 0x7fff;
+  }
+
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+// Accepts new notes ({ id, octave }) and older saved ones ("C")
+function toPlayedNote(raw: any): PlayedNote | null {
+  const id = (typeof raw === "string" ? raw : raw?.id ?? raw?.note) as NoteId;
+
+  if (!NOTES[id]) {
+    console.warn("Skipped unknown note:", raw);
+    return null;
+  }
+
+  return { id, octave: raw?.octave ?? 0 };
+}
+
+export async function exportCompositionWav(
+  steps: CompositionStep[],
+  tempo: number,
+  filename: string
+): Promise<void> {
+  // Let the "Preparing..." message appear first
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const beatSeconds = 60 / tempo;
+  // File length = recording length, max 10 minutes
+let elapsed = 0;
+let totalSeconds = 0;
+
+for (const step of steps) {
+  const duration = step.beats * beatSeconds;
+  const ring = Math.max(duration, PIANO.shortSeconds);
+
+  totalSeconds = Math.max(totalSeconds, elapsed + ring);
+  elapsed += duration;
+}
+
+totalSeconds = Math.min(totalSeconds, EXPORT_SECONDS);
+
+const data = new Float32Array(Math.ceil(SAMPLE_RATE * totalSeconds));
+
+  let time = 0;
+
+  for (let s = 0; s < steps.length; s++) {
+    const step = steps[s];
+    const duration = step.beats * beatSeconds;
+    const startSample = Math.round(time * SAMPLE_RATE);
+
+    if (startSample >= data.length) break;
+
+    // Same ring time as live playback
+    const ring = Math.max(duration, PIANO.shortSeconds);
+
+    for (const raw of step.notes) {
+      const note = toPlayedNote(raw);
+      if (note) {
+        addPianoNote(data, noteFrequency(note), startSample, ring);
+      }
+    }
+
+    time += duration;
+
+    // Keep the page responsive on long compositions
+    if (s % 20 === 19) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
     }
   }
 
-  writeString(0, "RIFF");
-  view.setUint32(4, 36 + samples.length * 2, true);
-  writeString(8, "WAVE");
-  writeString(12, "fmt ");
-
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-
-  writeString(36, "data");
-  view.setUint32(40, samples.length * 2, true);
-
-  for (let i = 0; i < samples.length; i++) {
-    const sample = Math.max(-1, Math.min(1, samples[i]));
-
-    view.setInt16(
-      44 + i * 2,
-      sample < 0
-        ? sample * 32768
-        : sample * 32767,
-      true
-    );
+  // Keep chords from clipping
+  let peak = 0;
+  for (let i = 0; i < data.length; i++) {
+    const value = Math.abs(data[i]);
+    if (value > peak) peak = value;
   }
 
-  const blob = new Blob([buffer], {
-    type: "audio/wav",
-  });
+  const scale = peak > 0.95 ? 0.95 / peak : 1;
 
+  const blob = encodeWav(data, scale);
   const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
 
+  const link = document.createElement("a");
   link.href = url;
   link.download = filename;
-
   document.body.appendChild(link);
   link.click();
   link.remove();
 
-  setTimeout(() => {
-    URL.revokeObjectURL(url);
-  }, 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

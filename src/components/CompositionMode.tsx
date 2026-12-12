@@ -1,28 +1,170 @@
-
 import { useEffect, useRef, useState } from "react";
 
 import { NOTES, type NoteId } from "../lib/notes";
-import { playNote } from "../lib/audio";
-import { exportCompositionWav } from "../lib/tempexportAudio";
+import {
+  PIANO,
+  playNoteFor,
+  noteKey,
+  noteLabel,
+  type PlayedNote,
+  type SustainedNote,
+} from "../lib/audio";
+import {
+  exportCompositionWav,
+  type CompositionStep,
+} from "../lib/tempexportAudio";
 
 type CompositionModeProps = {
-  detectedNote: NoteId | null;
-  gestureEvent: number;
+  activeNotes: PlayedNote[]; // notes currently held by the hands (duplicates allowed)
   active: boolean;
 };
 
 type SavedComposition = {
   id: string;
   name: string;
-  notes: NoteId[];
+  steps: CompositionStep[];
   tempo: number;
   savedAt: string;
 };
 
-const MAX_NOTES = 200;
+type PendingNote = {
+  note: PlayedNote;
+  start: number;
+  end: number | null;
+};
+
+type PendingGroup = {
+  startedAt: number;
+  notes: PendingNote[];
+};
+
+type LiveNote = {
+  note: PlayedNote;
+  ms: number;
+  beats: number;
+};
+
+const MAX_COMPOSITION_MS = 10 * 60 * 1000; // 10 minutes of composed music
+const WARNING_MS = 9 * 60 * 1000 + 30 * 1000; // 9:30
+const MAX_HOLD_MS = 15000; // sustain limit per note
+const CHORD_WINDOW_MS = 350; // notes started within this time play together
 const STORAGE_KEY = "handnote-saved-compositions";
 
+// localStorage holds about 5 million characters in most browsers
+const STORAGE_LIMIT = 5 * 1024 * 1024;
+
 const VALID_NOTES = Object.keys(NOTES) as NoteId[];
+
+function isNoteId(value: unknown): value is NoteId {
+  return VALID_NOTES.includes(value as NoteId);
+}
+
+// Accepts the new format ({ id, octave }) and the old format ("do")
+function toPlayedNote(value: unknown): PlayedNote | null {
+  if (isNoteId(value)) return { id: value, octave: 0 };
+
+  if (value && typeof value === "object") {
+    const item = value as { id?: unknown; octave?: unknown };
+    const octave = item.octave;
+
+    if (
+      isNoteId(item.id) &&
+      (octave === -1 || octave === 0 || octave === 1)
+    ) {
+      return { id: item.id, octave };
+    }
+  }
+
+  return null;
+}
+
+function formatTime(ms: number): string {
+  const totalSeconds = Math.floor(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+
+  return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+}
+
+// Length of the composed music (sum of all note beats at the given tempo)
+function compositionMs(steps: CompositionStep[], tempo: number): number {
+  const beats = steps.reduce((sum, step) => sum + step.beats, 0);
+  return beats * (60000 / tempo);
+}
+
+function countNotes(
+  list: PlayedNote[]
+): Map<string, { note: PlayedNote; count: number }> {
+  const counts = new Map<string, { note: PlayedNote; count: number }>();
+
+  for (const note of list) {
+    const key = noteKey(note);
+    const existing = counts.get(key);
+
+    if (existing) existing.count++;
+    else counts.set(key, { note, count: 1 });
+  }
+
+  return counts;
+}
+
+// Supports the new format (steps) and the old format (single notes)
+function normalizeSteps(
+  entry: Record<string, unknown>
+): CompositionStep[] | null {
+  if (Array.isArray(entry.steps)) {
+    const steps: CompositionStep[] = [];
+
+    for (const item of entry.steps) {
+      if (!item || typeof item !== "object") return null;
+
+      const step = item as { notes?: unknown; beats?: unknown };
+
+      if (
+        !Array.isArray(step.notes) ||
+        step.notes.length === 0 ||
+        step.notes.length > 64
+      ) {
+        return null;
+      }
+
+      const notes: PlayedNote[] = [];
+
+      for (const raw of step.notes) {
+        const note = toPlayedNote(raw);
+        if (!note) return null;
+        notes.push(note);
+      }
+
+      if (
+        typeof step.beats !== "number" ||
+        !Number.isFinite(step.beats) ||
+        step.beats < 1 ||
+        step.beats > 1000
+      ) {
+        return null;
+      }
+
+      steps.push({ notes, beats: step.beats });
+    }
+
+    return steps;
+  }
+
+  if (Array.isArray(entry.notes)) {
+    const steps: CompositionStep[] = [];
+
+    for (const raw of entry.notes) {
+      const note = toPlayedNote(raw);
+      if (!note) return null;
+      steps.push({ notes: [note], beats: 1 });
+    }
+
+    return steps;
+  }
+
+  return null;
+}
 
 function readSavedCompositions(): SavedComposition[] {
   try {
@@ -32,42 +174,92 @@ function readSavedCompositions(): SavedComposition[] {
     const parsed: unknown = JSON.parse(stored);
     if (!Array.isArray(parsed)) return [];
 
-    return parsed.filter((item): item is SavedComposition => {
-      if (!item || typeof item !== "object") return false;
+    const result: SavedComposition[] = [];
 
-      const entry = item as Partial<SavedComposition>;
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
 
-      return (
-        typeof entry.id === "string" &&
-        typeof entry.name === "string" &&
-        typeof entry.savedAt === "string" &&
-        typeof entry.tempo === "number" &&
-        Number.isFinite(entry.tempo) &&
-        entry.tempo >= 60 &&
-        entry.tempo <= 500 &&
-        Array.isArray(entry.notes) &&
-        entry.notes.length <= MAX_NOTES &&
-        entry.notes.every((note) =>
-          VALID_NOTES.includes(note as NoteId)
-        )
-      );
-    });
+      const entry = item as Record<string, unknown>;
+      const steps = normalizeSteps(entry);
+
+      if (
+        typeof entry.id !== "string" ||
+        typeof entry.name !== "string" ||
+        typeof entry.savedAt !== "string" ||
+        typeof entry.tempo !== "number" ||
+        !Number.isFinite(entry.tempo) ||
+        entry.tempo < 60 ||
+        entry.tempo > 1000 ||
+        !steps
+      ) {
+        continue;
+      }
+
+      result.push({
+        id: entry.id,
+        name: entry.name,
+        savedAt: entry.savedAt,
+        tempo: entry.tempo,
+        steps,
+      });
+    }
+
+    return result;
   } catch (error) {
     console.error("Could not read saved compositions:", error);
     return [];
   }
 }
 
+function copySteps(steps: CompositionStep[]): CompositionStep[] {
+  return steps.map((step) => ({
+    notes: step.notes.map((note) => ({ ...note })),
+    beats: step.beats,
+  }));
+}
+
+// "Do + High Mi", "Do ×2"
+function describeStep(step: CompositionStep): string {
+  return Array.from(countNotes(step.notes).values())
+    .map(({ note, count }) =>
+      count > 1 ? `${noteLabel(note)} ×${count}` : noteLabel(note)
+    )
+    .join(" + ");
+}
+
+// Splits repeated notes into separate steps:
+// [Do, Do] -> [Do], [Do]      [Do, Do, Mi] -> [Do, Mi], [Do]
+function splitRepeats(notes: PendingNote[]): PendingNote[][] {
+  const layers: PendingNote[][] = [];
+  const seen = new Map<string, number>();
+
+  for (const item of notes) {
+    const key = noteKey(item.note);
+    const index = seen.get(key) ?? 0;
+
+    (layers[index] ??= []).push(item);
+    seen.set(key, index + 1);
+  }
+
+  return layers;
+}
+
 export default function CompositionMode({
-  detectedNote,
-  gestureEvent,
+  activeNotes,
   active,
 }: CompositionModeProps) {
-  const [melody, setMelody] = useState<NoteId[]>([]);
+  const [melody, setMelody] = useState<CompositionStep[]>([]);
   const [recording, setRecording] = useState(false);
   const [tempo, setTempo] = useState(100);
   const [playing, setPlaying] = useState(false);
   const [playIndex, setPlayIndex] = useState(0);
+
+  // Music time of notes that are still being held (not saved yet)
+  const [pendingMs, setPendingMs] = useState(0);
+  const [liveNotes, setLiveNotes] = useState<LiveNote[]>([]);
+
+  // Playback position (pauses when playback is paused)
+  const [playPosMs, setPlayPosMs] = useState(0);
 
   const [message, setMessage] = useState(
     "Press Start Recording, then perform hand gestures."
@@ -81,15 +273,23 @@ export default function CompositionMode({
   const [currentCompositionId, setCurrentCompositionId] =
     useState<string | null>(null);
 
-  const lastEventRef = useRef(gestureEvent);
-
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
   );
 
   const nextIndexRef = useRef(0);
+  const stepStartRef = useRef(0);
   const melodyRef = useRef(melody);
   const tempoRef = useRef(tempo);
+  const recordingRef = useRef(false);
+  const warnedRef = useRef(false);
+
+  // Notes currently sounding during playback (so Pause can silence them)
+  const playVoicesRef = useRef<SustainedNote[]>([]);
+
+  // Recording of held / simultaneous notes
+  const pendingRef = useRef<PendingGroup[]>([]);
+  const prevActiveRef = useRef<PlayedNote[]>([]);
 
   useEffect(() => {
     melodyRef.current = melody;
@@ -99,91 +299,312 @@ export default function CompositionMode({
     tempoRef.current = tempo;
   }, [tempo]);
 
-  function updateMelody(notes: NoteId[]) {
-    melodyRef.current = notes;
-    setMelody(notes);
+  function setRecordingState(value: boolean) {
+    recordingRef.current = value;
+    setRecording(value);
   }
 
-  function stopPlayback(reset = false) {
+  function updateMelody(steps: CompositionStep[]) {
+    melodyRef.current = steps;
+    setMelody(steps);
+  }
+
+  function durationUpTo(index: number): number {
+    return compositionMs(
+      melodyRef.current.slice(0, index),
+      tempoRef.current
+    );
+  }
+
+  function silencePlaybackVoices() {
+    playVoicesRef.current.forEach((voice) => voice.stop());
+    playVoicesRef.current = [];
+  }
+
+  // silence = false lets the last note finish naturally at the end
+  function stopPlayback(reset = false, silence = true) {
     if (timerRef.current !== null) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+
+    if (silence) silencePlaybackVoices();
 
     setPlaying(false);
 
     if (reset) {
       nextIndexRef.current = 0;
       setPlayIndex(0);
+      setPlayPosMs(0);
     }
   }
 
-  
-  useEffect(() => {
-    if (!active) {
-      lastEventRef.current = gestureEvent;
-      setRecording(false);
+  // ---------- Recording (hands) ----------
 
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
+  function startRecordedNote(note: PlayedNote, now: number) {
+    let group = pendingRef.current[pendingRef.current.length - 1];
+
+    if (!group || now - group.startedAt > CHORD_WINDOW_MS) {
+      group = { startedAt: now, notes: [] };
+      pendingRef.current.push(group);
+    }
+
+    group.notes.push({ note, start: now, end: null });
+  }
+
+  function endRecordedNote(note: PlayedNote, now: number) {
+    const key = noteKey(note);
+
+    for (const group of pendingRef.current) {
+      const found = group.notes.find(
+        (item) => noteKey(item.note) === key && item.end === null
+      );
+
+      if (found) {
+        found.end = now;
+        return;
+      }
+    }
+  }
+
+  // Turns finished groups into melody steps (in the order they started)
+  function flushPending() {
+    const beatMs = 60000 / tempoRef.current;
+    const maxHoldBeats = Math.max(1, Math.round(MAX_HOLD_MS / beatMs));
+    let usedMs = compositionMs(melodyRef.current, tempoRef.current);
+    const added: CompositionStep[] = [];
+
+    while (pendingRef.current.length > 0) {
+      const head = pendingRef.current[0];
+
+      if (head.notes.some((item) => item.end === null)) break;
+
+      for (const layer of splitRepeats(head.notes)) {
+        const holdMs = Math.max(
+          ...layer.map((item) =>
+            Math.min((item.end ?? item.start) - item.start, MAX_HOLD_MS)
+          )
+        );
+
+        // Never go past the 10 minute limit
+        const allowed = Math.floor(
+          (MAX_COMPOSITION_MS - usedMs) / beatMs + 1e-9
+        );
+
+        if (allowed < 1) break;
+
+        const beats = Math.min(
+          maxHoldBeats,
+          allowed,
+          Math.max(1, Math.floor(holdMs / beatMs))
+        );
+
+        added.push({
+          notes: layer.map((item) => ({ ...item.note })),
+          beats,
+        });
+
+        usedMs += beats * beatMs;
       }
 
-      setPlaying(false);
-      nextIndexRef.current = 0;
-      setPlayIndex(0);
+      pendingRef.current.shift();
     }
-  }, [active, gestureEvent]);
 
-  
+    if (added.length > 0) {
+      updateMelody([...melodyRef.current, ...added]);
+      setMessage(`${added.map(describeStep).join(", ")} added.`);
+    }
+
+    // No room left for another beat: stop recording
+    if (MAX_COMPOSITION_MS - usedMs < beatMs - 1e-6) {
+      pendingRef.current = [];
+      setRecordingState(false);
+      setMessage("10:00 limit reached. Recording stopped.");
+    }
+  }
+
+  // Close anything still being held and save it
+  function finishPending() {
+    const now = performance.now();
+
+    for (const group of pendingRef.current) {
+      for (const item of group.notes) {
+        if (item.end === null) item.end = now;
+      }
+    }
+
+    flushPending();
+    pendingRef.current = [];
+  }
+
+  // React to the notes the hands are holding
+  useEffect(() => {
+    const previous = prevActiveRef.current;
+    prevActiveRef.current = activeNotes;
+
+    if (!active || !recordingRef.current) return;
+
+    const now = performance.now();
+
+    const before = countNotes(previous);
+    const after = countNotes(activeNotes);
+
+    const keys = new Set<string>([...before.keys(), ...after.keys()]);
+
+    for (const key of keys) {
+      const b = before.get(key)?.count ?? 0;
+      const a = after.get(key)?.count ?? 0;
+      const note = (after.get(key) ?? before.get(key))!.note;
+
+      for (let i = b; i < a; i++) startRecordedNote(note, now);
+      for (let i = a; i < b; i++) endRecordedNote(note, now);
+    }
+
+    flushPending();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeNotes]);
+
+  // While recording: live beat bars, 9:30 warning, 10:00 stop.
+  // The timer only moves when notes are being played.
+  useEffect(() => {
+    if (!recording) {
+      setLiveNotes([]);
+      setPendingMs(0);
+      return;
+    }
+
+    const id = setInterval(() => {
+      const now = performance.now();
+      const beatMs = 60000 / tempoRef.current;
+
+      const held: LiveNote[] = [];
+      let pendingTotal = 0;
+
+      for (const group of pendingRef.current) {
+        for (const layer of splitRepeats(group.notes)) {
+          let layerHold = 0;
+
+          for (const item of layer) {
+            const ms = Math.min(
+              (item.end ?? now) - item.start,
+              MAX_HOLD_MS
+            );
+
+            layerHold = Math.max(layerHold, ms);
+
+            if (item.end === null) {
+              held.push({
+                note: item.note,
+                ms,
+                beats: Math.max(1, Math.floor(ms / beatMs)),
+              });
+            }
+          }
+
+          pendingTotal +=
+            Math.max(1, Math.floor(layerHold / beatMs)) * beatMs;
+        }
+      }
+
+      setLiveNotes(held);
+      setPendingMs(pendingTotal);
+
+      const total =
+        compositionMs(melodyRef.current, tempoRef.current) +
+        pendingTotal;
+
+      if (total < WARNING_MS) {
+        warnedRef.current = false;
+      } else if (!warnedRef.current) {
+        warnedRef.current = true;
+        setMessage(
+          "⚠ 30 seconds of composition left. Recording stops automatically at 10:00."
+        );
+      }
+
+      if (total >= MAX_COMPOSITION_MS - 1e-6) {
+        finishPending();
+        setRecordingState(false);
+        setMessage("10:00 limit reached. Recording stopped.");
+      }
+    }, 100);
+
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recording]);
+
+  // Playback position clock
+  useEffect(() => {
+    if (!playing) return;
+
+    const id = setInterval(() => {
+      const steps = melodyRef.current;
+      const index = nextIndexRef.current - 1;
+
+      if (index < 0 || index >= steps.length) return;
+
+      const beatMs = 60000 / tempoRef.current;
+      const stepMs = steps[index].beats * beatMs;
+
+      setPlayPosMs(
+        durationUpTo(index) +
+          Math.min(performance.now() - stepStartRef.current, stepMs)
+      );
+    }, 100);
+
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing]);
+
+  // Leaving Composition: stop everything (including sound)
   useEffect(() => {
     if (!active) {
-      lastEventRef.current = gestureEvent;
-      return;
+      pendingRef.current = [];
+      setRecordingState(false);
+      stopPlayback(true);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
 
-    if (gestureEvent === lastEventRef.current) return;
-
-    lastEventRef.current = gestureEvent;
-
-    if (!recording || detectedNote === null) return;
-
-    if (melodyRef.current.length >= MAX_NOTES) {
-      setRecording(false);
-      setMessage(`Maximum of ${MAX_NOTES} notes reached.`);
-      return;
-    }
-
-    const updated = [...melodyRef.current, detectedNote];
-
-    updateMelody(updated);
-    setMessage(`${NOTES[detectedNote].name} added to your melody.`);
-
-    if (updated.length >= MAX_NOTES) {
-      setRecording(false);
-      setMessage(`Maximum of ${MAX_NOTES} notes reached.`);
-    }
-  }, [gestureEvent, detectedNote, recording, active]);
+  // ---------- Playback (does NOT stop recording) ----------
 
   function scheduleNextNote() {
-    const notes = melodyRef.current;
+    const steps = melodyRef.current;
     const index = nextIndexRef.current;
 
-    if (index >= notes.length) {
-      stopPlayback(true);
+    if (index >= steps.length) {
+      // Finished naturally: let the last note ring out
+      stopPlayback(true, false);
       setMessage("Playback completed.");
       return;
     }
 
-    playNote(notes[index]);
+    const step = steps[index];
+    const beatMs = (60 / tempoRef.current) * 1000;
+
+    // Same ring time as the downloaded WAV
+    const ringSeconds = Math.max(
+      (step.beats * beatMs) / 1000,
+      PIANO.shortSeconds
+    );
+
+    const handles = step.notes.map((note) =>
+      playNoteFor(note.id, note.octave, ringSeconds)
+    );
+
+    // Remember recent notes so Pause can silence them
+    playVoicesRef.current = [
+      ...playVoicesRef.current,
+      ...handles,
+    ].slice(-128);
+
+    stepStartRef.current = performance.now();
     setPlayIndex(index);
     nextIndexRef.current = index + 1;
 
-    const beatDuration = (60 / tempoRef.current) * 1000;
-
     timerRef.current = setTimeout(
       scheduleNextNote,
-      beatDuration
+      step.beats * beatMs
     );
   }
 
@@ -195,14 +616,21 @@ export default function CompositionMode({
 
     if (playing) return;
 
-    setRecording(false);
     setPlaying(true);
-    setMessage("Playing your composition...");
+    setMessage(
+      recordingRef.current
+        ? "Playing your composition. Recording is still active."
+        : "Playing your composition..."
+    );
     scheduleNextNote();
   }
 
   function pausePlayback() {
-    stopPlayback();
+    // Resume will replay the step that was interrupted
+    nextIndexRef.current = Math.max(0, nextIndexRef.current - 1);
+
+    stopPlayback(); // also silences all sounding notes
+    setPlayPosMs(durationUpTo(nextIndexRef.current));
     setMessage("Playback paused.");
   }
 
@@ -216,29 +644,43 @@ export default function CompositionMode({
 
     nextIndexRef.current = 0;
     setPlayIndex(0);
+    setPlayPosMs(0);
     setPlaying(true);
-    setRecording(false);
-    setMessage("Playing from the beginning...");
+    setMessage(
+      recordingRef.current
+        ? "Playing from the beginning. Recording is still active."
+        : "Playing from the beginning..."
+    );
 
     scheduleNextNote();
   }
 
+  // Stop/Resume recording keeps the composition and its timer
   function toggleRecording() {
-    if (playing) stopPlayback(true);
-
     if (recording) {
-      setRecording(false);
-      setMessage("Recording stopped.");
-    } else {
-      if (melodyRef.current.length >= MAX_NOTES) {
-        setMessage("Remove a note before recording more.");
-        return;
-      }
-
-      lastEventRef.current = gestureEvent;
-      setRecording(true);
-      setMessage("Recording active.");
+      finishPending();
+      setRecordingState(false);
+      setMessage("Recording paused. Your composition time is kept.");
+      return;
     }
+
+    const beatMs = 60000 / tempoRef.current;
+    const used = compositionMs(melodyRef.current, tempoRef.current);
+
+    if (MAX_COMPOSITION_MS - used < beatMs - 1e-6) {
+      setMessage(
+        "The 10:00 limit is reached. Undo or clear notes to record more."
+      );
+      return;
+    }
+
+    pendingRef.current = [];
+    setRecordingState(true);
+    setMessage(
+      melodyRef.current.length > 0
+        ? "Recording resumed. New notes are added to the end."
+        : "Recording active. Show thumbs up to start recognition. One hand shows a note; the other hand sets the pitch (thumb + index = higher, thumb + index + middle = lower)."
+    );
   }
 
   function undoNote() {
@@ -250,7 +692,8 @@ export default function CompositionMode({
 
   function clearMelody() {
     stopPlayback(true);
-    setRecording(false);
+    pendingRef.current = [];
+    setRecordingState(false);
     updateMelody([]);
     setCurrentCompositionId(null);
     setCompositionName("");
@@ -275,17 +718,23 @@ export default function CompositionMode({
     }
   }
 
-  // Download an individual saved composition as a WAV file.
+  // Download an individual saved composition as a 10:00 WAV file.
   async function handleDownloadSavedComposition(
     composition: SavedComposition
   ) {
-    if (composition.notes.length === 0) {
+    if (composition.steps.length === 0) {
       setMessage("This composition has no notes to export.");
       return;
     }
 
     try {
-      setMessage(`Preparing "${composition.name}" for download...`);
+      const length = formatTime(
+        compositionMs(composition.steps, composition.tempo)
+      );
+
+      setMessage(
+        `Preparing "${composition.name}" (${length} audio file)...`
+      );
 
       const safeName = composition.name
         .trim()
@@ -298,7 +747,7 @@ export default function CompositionMode({
       }.wav`;
 
       await exportCompositionWav(
-        composition.notes,
+        composition.steps,
         composition.tempo,
         filename
       );
@@ -330,7 +779,7 @@ export default function CompositionMode({
     const composition: SavedComposition = {
       id: existing?.id ?? crypto.randomUUID(),
       name,
-      notes: [...melodyRef.current],
+      steps: copySteps(melodyRef.current),
       tempo,
       savedAt: new Date().toISOString(),
     };
@@ -349,10 +798,10 @@ export default function CompositionMode({
 
   function loadComposition(composition: SavedComposition) {
     stopPlayback(true);
-    setRecording(false);
-    lastEventRef.current = gestureEvent;
+    pendingRef.current = [];
+    setRecordingState(false);
 
-    updateMelody([...composition.notes]);
+    updateMelody(copySteps(composition.steps));
     setTempo(composition.tempo);
     tempoRef.current = composition.tempo;
     setCompositionName(composition.name);
@@ -389,7 +838,8 @@ export default function CompositionMode({
 
   function newComposition() {
     stopPlayback(true);
-    setRecording(false);
+    pendingRef.current = [];
+    setRecordingState(false);
     updateMelody([]);
     setTempo(100);
     tempoRef.current = 100;
@@ -398,33 +848,190 @@ export default function CompositionMode({
     setMessage("New composition started.");
   }
 
-  // Clean up timers on unmount.
+  // Clean up timers and sound on unmount.
   useEffect(() => {
     return () => {
       if (timerRef.current !== null) {
         clearTimeout(timerRef.current);
       }
+
+      playVoicesRef.current.forEach((voice) => voice.stop());
+      playVoicesRef.current = [];
     };
   }, []);
 
+  // Composition time = length of the music (silence does not count)
+  const savedMs = compositionMs(melody, tempo);
+  const composedMs = savedMs + pendingMs;
+  const timePercent = Math.min(
+    100,
+    (composedMs / MAX_COMPOSITION_MS) * 100
+  );
+  const nearLimit = composedMs >= WARNING_MS;
+
+  // Slowest tempo that keeps the current notes within 10:00
+  const totalBeats = melody.reduce(
+    (sum, step) => sum + step.beats,
+    0
+  );
+  const minTempo = Math.min(
+    1000,
+    Math.max(60, Math.ceil(totalBeats / 10 / 5) * 5)
+  );
+
+  // How much of the browser storage the saved compositions use (approximate)
+  const usedChars = savedCompositions.length
+    ? JSON.stringify(savedCompositions).length
+    : 0;
+  const storagePercent = Math.min(100, (usedChars / STORAGE_LIMIT) * 100);
+  const storageColor =
+    storagePercent >= 90 ? "#f87171" : storagePercent >= 70 ? "#fbbf24" : "#2EE6A6";
+
   return (
     <section className="composition-panel">
-            <div className="composition-header">
-  <h2>Composition Mode</h2>
+      <div className="composition-header">
+        <h2>Composition Mode</h2>
 
-  <button
-    className={`composition-record-button ${recording ? "recording" : ""}`}
-    onClick={toggleRecording}
-  >
-    {recording ? "■ Stop Recording" : "● Start Recording"}
-  </button>
-</div>
+        <button
+          className={`composition-record-button ${
+            recording ? "recording" : ""
+          }`}
+          onClick={toggleRecording}
+        >
+          {recording
+            ? "■ Pause Recording"
+            : melody.length > 0
+              ? "● Resume Recording"
+              : "● Start Recording"}
+        </button>
+      </div>
+
+      {/* Composition time (10 minute limit) */}
+      <div
+        style={{
+          margin: "12px 0",
+          padding: 12,
+          borderRadius: 12,
+          background: "rgba(255,255,255,0.06)",
+          border: "1px solid rgba(255,255,255,0.12)",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            fontWeight: 600,
+            marginBottom: 8,
+          }}
+        >
+          <span>
+            {recording ? "● Recording" : "Composition time"}
+          </span>
+
+          <span style={{ color: nearLimit ? "#fbbf24" : "inherit" }}>
+            {formatTime(composedMs)} /{" "}
+            {formatTime(MAX_COMPOSITION_MS)}
+          </span>
+        </div>
+
+        <div
+          style={{
+            height: 8,
+            borderRadius: 999,
+            background: "rgba(255,255,255,0.12)",
+            overflow: "hidden",
+          }}
+        >
+          <div
+            style={{
+              width: `${timePercent}%`,
+              height: "100%",
+              background: nearLimit ? "#fbbf24" : "#2EE6A6",
+              transition: "width 0.1s linear",
+            }}
+          />
+        </div>
+
+        {nearLimit && (
+          <p
+            role="alert"
+            style={{
+              margin: "10px 0 0",
+              color: "#fbbf24",
+              fontWeight: 600,
+            }}
+          >
+            {composedMs >= MAX_COMPOSITION_MS - 1
+              ? "10:00 limit reached."
+              : "⚠ Less than 30 seconds of composition left. Recording stops automatically at 10:00."}
+          </p>
+        )}
+
+        {/* Live beat counter for held gestures */}
+        {recording && (
+          <div style={{ marginTop: 12 }}>
+            {liveNotes.length === 0 ? (
+              <p style={{ margin: 0, opacity: 0.7, fontSize: 14 }}>
+                Hold a gesture to see its beats here.
+              </p>
+            ) : (
+              <div style={{ display: "grid", gap: 8 }}>
+                {liveNotes.map((live, index) => (
+                  <div key={index}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        fontSize: 14,
+                        marginBottom: 4,
+                      }}
+                    >
+                      <strong>{noteLabel(live.note)}</strong>
+
+                      <span>
+                        {live.beats}{" "}
+                        {live.beats === 1 ? "beat" : "beats"} ·{" "}
+                        {(live.ms / 1000).toFixed(1)}s
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        height: 10,
+                        borderRadius: 999,
+                        background: "rgba(255,255,255,0.12)",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            (live.ms / MAX_HOLD_MS) * 100
+                          )}%`,
+                          height: "100%",
+                          background: "#FF6B5B",
+                          transition: "width 0.1s linear",
+                        }}
+                      />
+                    </div>
+                  </div>
+                ))}
+
+                <small style={{ opacity: 0.7 }}>
+                  A held note sounds for up to 15 seconds.
+                </small>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Melody timeline */}
       <div className="composition-timeline">
         <div className="composition-section-heading">
           <h3>My Melody</h3>
-          <span>{melody.length} / {MAX_NOTES} notes</span>
+          <span>{melody.length} notes</span>
         </div>
 
         {melody.length === 0 ? (
@@ -434,22 +1041,25 @@ export default function CompositionMode({
           </div>
         ) : (
           <div className="composition-notes">
-            {melody.map((note, index) => (
+            {melody.map((step, index) => (
               <div
                 key={index}
                 className={`composition-note ${
                   playing && index === playIndex ? "playing" : ""
                 }`}
               >
-                <small>{index + 1}</small>
-                <strong>{NOTES[note].name}</strong>
+                <small>
+                  {index + 1}
+                  {step.beats > 1 ? ` · ${step.beats} beats` : ""}
+                </small>
+                <strong>{describeStep(step)}</strong>
               </div>
             ))}
           </div>
         )}
       </div>
 
-      {}
+      {/* Tempo (locked while recording so the timer stays accurate) */}
       <div className="composition-tempo">
         <div className="composition-section-heading">
           <h3>Playback Tempo</h3>
@@ -458,10 +1068,11 @@ export default function CompositionMode({
 
         <input
           type="range"
-          min="60"
+          min={minTempo}
           max="1000"
           step="5"
           value={tempo}
+          disabled={recording}
           onChange={(event) =>
             setTempo(Number(event.target.value))
           }
@@ -469,12 +1080,12 @@ export default function CompositionMode({
         />
 
         <div className="composition-tempo-labels">
-          <span>Slow · 60 BPM</span>
+          <span>Slow · {minTempo} BPM</span>
           <span>Fast · 1000 BPM</span>
         </div>
       </div>
 
-      {}
+      {/* Playback controls */}
       <div className="composition-controls">
         <button
           onClick={startPlayback}
@@ -483,10 +1094,7 @@ export default function CompositionMode({
           ▶ {playIndex > 0 ? "Resume" : "Play"}
         </button>
 
-        <button
-          onClick={pausePlayback}
-          disabled={!playing}
-        >
+        <button onClick={pausePlayback} disabled={!playing}>
           ⏸ Pause
         </button>
 
@@ -498,19 +1106,17 @@ export default function CompositionMode({
         </button>
       </div>
 
-      {}
+      <p style={{ margin: "8px 0 0", fontSize: 14, opacity: 0.8 }}>
+        Playback: {formatTime(playPosMs)} / {formatTime(savedMs)}
+      </p>
+
+      {/* Edit controls */}
       <div className="composition-edit-controls">
-        <button
-          onClick={undoNote}
-          disabled={!melody.length}
-        >
+        <button onClick={undoNote} disabled={!melody.length}>
           ↶ Undo Last Note
         </button>
 
-        <button
-          onClick={clearMelody}
-          disabled={!melody.length}
-        >
+        <button onClick={clearMelody} disabled={!melody.length}>
           Clear Composition
         </button>
       </div>
@@ -542,9 +1148,7 @@ export default function CompositionMode({
         </div>
 
         {currentCompositionId && (
-          <p className="composition-save-hint">
-            Saving updates.
-          </p>
+          <p className="composition-save-hint">Saving updates.</p>
         )}
 
         <button
@@ -562,6 +1166,45 @@ export default function CompositionMode({
           <span>{savedCompositions.length} saved</span>
         </div>
 
+        {/* Browser storage meter */}
+        <div style={{ marginBottom: 12, fontSize: 14 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+            <span>Browser storage used</span>
+            <span>
+              {(usedChars / 1024).toFixed(1)} KB of about 5 MB (
+              {storagePercent.toFixed(1)}%)
+            </span>
+          </div>
+
+          <div
+            role="progressbar"
+            aria-label="Browser storage used"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(storagePercent)}
+            style={{
+              height: 8,
+              borderRadius: 999,
+              background: "rgba(255,255,255,0.12)",
+              overflow: "hidden",
+            }}
+          >
+            <div
+              style={{
+                width: `${storagePercent}%`,
+                height: "100%",
+                background: storageColor,
+              }}
+            />
+          </div>
+
+          {storagePercent >= 90 && (
+            <p role="alert" style={{ margin: "8px 0 0", color: "#f87171" }}>
+              ⚠ Storage is almost full. Download and delete old compositions.
+            </p>
+          )}
+        </div>
+
         {savedCompositions.length === 0 ? (
           <p className="composition-library-empty">
             No saved compositions yet.
@@ -577,7 +1220,7 @@ export default function CompositionMode({
                   <strong>{composition.name}</strong>
 
                   <span>
-                    {composition.notes.length} notes ·{" "}
+                    {composition.steps.length} notes ·{" "}
                     {composition.tempo} BPM
                   </span>
 
@@ -591,14 +1234,11 @@ export default function CompositionMode({
 
                 <div className="composition-library-actions">
                   <button
-                    onClick={() =>
-                      loadComposition(composition)
-                    }
+                    onClick={() => loadComposition(composition)}
                   >
                     Load
                   </button>
 
-                  {}
                   <button
                     type="button"
                     onClick={() =>

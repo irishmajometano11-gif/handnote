@@ -8,33 +8,32 @@ import HomePage from "./components/HandNoteLanding";
 import HowItWorksPage from "./components/HowItWorksPage";
 import About from "./components/AboutPage";
 
-import { enableAudio } from "./lib/audio";
-import { NOTES, type NoteId } from "./lib/notes";
+import {
+  enableAudio,
+  noteLabel,
+  type Octave,
+  type PlayedNote,
+} from "./lib/audio";
+import { type NoteId } from "./lib/notes";
 
-type Mode =
-  | "home"
-  | "how"
-  | "about"
-  | "learn"
-  | "practice"
-  | "composition";
+// "learn" and "practice" are the two steps of one feature: Learn & Practice
+type Mode = "home" | "how" | "about" | "learn" | "practice" | "composition";
 
 export default function App() {
   const [mode, setMode] = useState<Mode>("home");
 
   // Track whether the user has started learning
   const [learningStarted, setLearningStarted] = useState(false);
-
-  const [detectedNote, setDetectedNote] =
-    useState<NoteId | null>(null);
-
-  const [targetNote, setTargetNote] =
-    useState<NoteId>("do");
-
+  const [detectedNote, setDetectedNote] = useState<NoteId | null>(null);
+  const [detectedOctave, setDetectedOctave] = useState<Octave>(0);
+  const [targetNote, setTargetNote] = useState<NoteId>("do");
+  const [targetOctave, setTargetOctave] = useState<Octave>(0);
   const [gestureEvent, setGestureEvent] = useState(0);
 
-  // Fixed header: measure its height so the page content
-  // always starts right below it
+  // Notes currently held by the hands (Composition mode)
+  const [activeNotes, setActiveNotes] = useState<PlayedNote[]>([]);
+
+  // Fixed header: measure its height so the content starts below it
   const headerRef = useRef<HTMLDivElement>(null);
   const [headerHeight, setHeaderHeight] = useState(80);
 
@@ -43,7 +42,6 @@ export default function App() {
     if (!element) return;
 
     const update = () => setHeaderHeight(element.offsetHeight);
-
     update();
 
     const observer = new ResizeObserver(update);
@@ -60,12 +58,8 @@ export default function App() {
       });
     }
 
-    window.addEventListener("pointerdown", unlockAudio, {
-      once: true,
-    });
-    window.addEventListener("keydown", unlockAudio, {
-      once: true,
-    });
+    window.addEventListener("pointerdown", unlockAudio, { once: true });
+    window.addEventListener("keydown", unlockAudio, { once: true });
 
     return () => {
       window.removeEventListener("pointerdown", unlockAudio);
@@ -89,17 +83,12 @@ export default function App() {
     setMode("learn");
   }
 
-  // Handle navigation between pages
   function handleNavigate(nextMode: Mode) {
     const isLearningMode =
-      nextMode === "learn" ||
-      nextMode === "practice" ||
-      nextMode === "composition";
+      nextMode === "learn" || nextMode === "practice" || nextMode === "composition";
 
     // Prevent access to learning modes before starting
-    if (isLearningMode && !learningStarted) {
-      return;
-    }
+    if (isLearningMode && !learningStarted) return;
 
     setMode(nextMode);
   }
@@ -112,26 +101,37 @@ export default function App() {
     }
   }
 
+  function handleTargetChange(note: NoteId, octave: Octave) {
+    setTargetNote(note);
+    setTargetOctave(octave);
+  }
+
   const isHome = mode === "home";
   // Home, How it works and About share the landing-style header
-  const isLanding =
-    mode === "home" || mode === "how" || mode === "about";
-  const isCorrect = detectedNote === targetNote;
+  const isLanding = mode === "home" || mode === "how" || mode === "about";
+  const isLearnPractice = mode === "learn" || mode === "practice";
+
+  // Correct = right note AND right pitch
+  const isCorrect = detectedNote === targetNote && detectedOctave === targetOctave;
+
+  function navButton(label: string, target: Mode, selected = mode === target) {
+    return (
+      <button
+        type="button"
+        className={selected ? "active" : ""}
+        onClick={() => handleNavigate(target)}
+        aria-current={selected ? "page" : undefined}
+      >
+        {label}
+      </button>
+    );
+  }
 
   return (
-    <div
-      className={`handnote-app ${
-        isLanding ? "home-active" : ""
-      }`}
-    >
+    <div className={`handnote-app ${isLanding ? "home-active" : ""}`}>
       {/* FIXED HEADER (stays on screen while scrolling) */}
       <div ref={headerRef} className="app-header-fixed">
-        <header
-          className={`app-header ${
-            isLanding ? "home-header" : ""
-          }`}
-        >
-          {/* BRAND */}
+        <header className={`app-header ${isLanding ? "home-header" : ""}`}>
           <button
             type="button"
             className="app-brand brand-home-link"
@@ -139,104 +139,23 @@ export default function App() {
             aria-label="Go to HandNote homepage"
           >
             <span className="brand-icon">♫</span>
-
             <div>
               <h1>HandNote</h1>
             </div>
           </button>
 
-          {/* NAVIGATION */}
-          <nav
-            className="mode-navigation"
-            aria-label="HandNote navigation"
-          >
-            {/* HOME - ALWAYS VISIBLE */}
-            <button
-              type="button"
-              className={isHome ? "active" : ""}
-              onClick={() => handleNavigate("home")}
-              aria-current={isHome ? "page" : undefined}
-            >
-              Home
-            </button>
+          <nav className="mode-navigation" aria-label="HandNote navigation">
+            {navButton("Home", "home", isHome)}
 
-            {/* HOW IT WORKS + ABOUT - LANDING SCREENS ONLY */}
-            {isLanding && (
+            {isLanding ? (
               <>
-                <button
-                  type="button"
-                  className={mode === "how" ? "active" : ""}
-                  onClick={() => handleNavigate("how")}
-                  aria-current={
-                    mode === "how" ? "page" : undefined
-                  }
-                >
-                  How it works
-                </button>
-
-                <button
-                  type="button"
-                  className={
-                    mode === "about" ? "active" : ""
-                  }
-                  onClick={() => handleNavigate("about")}
-                  aria-current={
-                    mode === "about" ? "page" : undefined
-                  }
-                >
-                  About
-                </button>
+                {navButton("How it works", "how")}
+                {navButton("About", "about")}
               </>
-            )}
-
-            {/* LEARNING MODES - HIDDEN ON LANDING SCREENS */}
-            {!isLanding && (
+            ) : (
               <>
-                {/* LEARN */}
-                <button
-                  type="button"
-                  className={
-                    mode === "learn" ? "active" : ""
-                  }
-                  onClick={() => handleNavigate("learn")}
-                  aria-current={
-                    mode === "learn" ? "page" : undefined
-                  }
-                >
-                  Learn
-                </button>
-
-                {/* PRACTICE */}
-                <button
-                  type="button"
-                  className={
-                    mode === "practice" ? "active" : ""
-                  }
-                  onClick={() => handleNavigate("practice")}
-                  aria-current={
-                    mode === "practice" ? "page" : undefined
-                  }
-                >
-                  Practice
-                </button>
-
-                {/* COMPOSE */}
-                <button
-                  type="button"
-                  className={
-                    mode === "composition" ? "active" : ""
-                  }
-                  onClick={() =>
-                    handleNavigate("composition")
-                  }
-                  aria-current={
-                    mode === "composition"
-                      ? "page"
-                      : undefined
-                  }
-                >
-                  Compose
-                </button>
+                {navButton("Learn & Practice", "learn", isLearnPractice)}
+                {navButton("Compose", "composition")}
               </>
             )}
           </nav>
@@ -244,28 +163,19 @@ export default function App() {
       </div>
 
       {/* SPACER: keeps the page content below the fixed header */}
-      <div
-        style={{ height: headerHeight, flexShrink: 0 }}
-        aria-hidden="true"
-      />
+      <div style={{ height: headerHeight, flexShrink: 0 }} aria-hidden="true" />
 
-      {/* HOMEPAGE */}
       {mode === "home" && (
         <HomePage
           onNavigate={(nextMode: Mode) => {
-            if (nextMode === "learn") {
-              handleStartLearning();
-            } else {
-              handleNavigate(nextMode);
-            }
+            if (nextMode === "learn") handleStartLearning();
+            else handleNavigate(nextMode);
           }}
         />
       )}
 
-      {/* HOW IT WORKS SCREEN */}
       {mode === "how" && <HowItWorksPage />}
 
-      {/* ABOUT SCREEN */}
       {mode === "about" && <About />}
 
       {/* LEARNING DASHBOARD */}
@@ -275,17 +185,16 @@ export default function App() {
           <section className="webcam-column">
             <HandTracker
               onGestureDetected={handleGestureDetected}
+              onOctaveChange={setDetectedOctave}
+              multiHand={mode === "composition"}
+              onActiveNotesChange={setActiveNotes}
             />
 
             {/* GESTURE FEEDBACK */}
             {mode === "learn" && (
               <div
                 className={`gesture-feedback ${
-                  detectedNote === null
-                    ? "waiting"
-                    : isCorrect
-                      ? "correct"
-                      : "incorrect"
+                  detectedNote === null ? "waiting" : isCorrect ? "correct" : "incorrect"
                 }`}
                 role="status"
                 aria-live="polite"
@@ -295,37 +204,54 @@ export default function App() {
                     ? " Waiting for gesture"
                     : isCorrect
                       ? "✓ Correct gesture!"
-                      : `↻ Try again — ${
-                          NOTES[detectedNote].name
-                        }`}
+                      : detectedNote === targetNote
+                        ? "↻ Right note, wrong pitch. Check your pitch hand."
+                        : `↻ Try again — ${noteLabel({
+                            id: detectedNote,
+                            octave: detectedOctave,
+                          })}`}
                 </span>
 
                 <span className="feedback-target">
-                  Target: {NOTES[targetNote].name}
+                  Target: {noteLabel({ id: targetNote, octave: targetOctave })}
                 </span>
               </div>
             )}
           </section>
 
-          {/* LEARNING PANELS */}
           <section className="learning-column">
-            {/* LEARN MODE */}
-            {mode === "learn" && (
-              <LearnMode
-                detectedNote={detectedNote}
-                onTargetChange={setTargetNote}
-              />
+            {/* LEARN & PRACTICE: choose the step */}
+            {isLearnPractice && (
+              <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+                {(["learn", "practice"] as const).map((step) => (
+                  <button
+                    key={step}
+                    type="button"
+                    onClick={() => setMode(step)}
+                    aria-pressed={mode === step}
+                    style={{
+                      flex: 1,
+                      padding: 12,
+                      borderRadius: 8,
+                      border: "1px solid #38bdf8",
+                      background: mode === step ? "#2563eb" : "#1e293b",
+                      color: "#fff",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {step === "learn" ? "1. Learn" : "2. Practice"}
+                  </button>
+                ))}
+              </div>
             )}
 
-            {/* PRACTICE MODE */}
-            <div
-              style={{
-                display:
-                  mode === "practice"
-                    ? "block"
-                    : "none",
-              }}
-            >
+            {mode === "learn" && (
+              <LearnMode detectedNote={detectedNote} onTargetChange={handleTargetChange} />
+            )}
+
+            {/* Kept mounted so progress is not lost when switching */}
+            <div style={{ display: mode === "practice" ? "block" : "none" }}>
               <PracticeMode
                 detectedNote={detectedNote}
                 gestureEvent={gestureEvent}
@@ -333,20 +259,8 @@ export default function App() {
               />
             </div>
 
-            {/* COMPOSITION MODE */}
-            <div
-              style={{
-                display:
-                  mode === "composition"
-                    ? "block"
-                    : "none",
-              }}
-            >
-              <CompositionMode
-                detectedNote={detectedNote}
-                gestureEvent={gestureEvent}
-                active={mode === "composition"}
-              />
+            <div style={{ display: mode === "composition" ? "block" : "none" }}>
+              <CompositionMode activeNotes={activeNotes} active={mode === "composition"} />
             </div>
           </section>
         </main>

@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { NOTES, type NoteId } from "../lib/notes";
+import { MEDIUM_LEVELS, HARD_LEVELS } from "../lib/songs";
+import SongPractice from "./SongPractice";
 
 type PracticeModeProps = {
   detectedNote: NoteId | null;
@@ -7,16 +9,11 @@ type PracticeModeProps = {
   active: boolean;
 };
 
-type ExerciseType = "single" | "sequence";
+type Difficulty = "easy" | "medium" | "hard";
 
+const PASS_ACCURACY = 80;
+const PROGRESS_KEY = "handnote-levels-passed";
 const noteIds = Object.keys(NOTES) as NoteId[];
-
-const sequences: NoteId[][] = [
-  ["do", "re", "mi"],
-  ["mi", "fa", "sol"],
-  ["sol", "la", "ti"],
-  ["do", "mi", "sol", "highDo"],
-];
 
 const gestureInstructions: Record<NoteId, string> = {
   do: "Raise only your index finger.",
@@ -31,306 +28,240 @@ const gestureInstructions: Record<NoteId, string> = {
 
 const initialFeedback = "Show the target gesture to the webcam.";
 
-export default function PracticeMode({
-  detectedNote,
-  gestureEvent,
-  active,
-}: PracticeModeProps) {
-  const [exerciseType, setExerciseType] =
-    useState<ExerciseType>("single");
+function readPassed(): string[] {
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(PROGRESS_KEY) ?? "[]");
+    return Array.isArray(stored) ? (stored as string[]) : [];
+  } catch {
+    return [];
+  }
+}
 
+export default function PracticeMode({ detectedNote, gestureEvent, active }: PracticeModeProps) {
+  const [difficulty, setDifficulty] = useState<Difficulty>("easy");
+  const [level, setLevel] = useState(0);
+  const [passed, setPassed] = useState<string[]>(readPassed);
+
+  // Easy level (single notes)
   const [targetIndex, setTargetIndex] = useState(0);
-  const [sequenceIndex, setSequenceIndex] = useState(0);
-  const [stepIndex, setStepIndex] = useState(0);
-
   const [correct, setCorrect] = useState(0);
   const [errors, setErrors] = useState(0);
-  const [completed, setCompleted] = useState(0);
-
-  // How many times each target note was missed.
-  const [missed, setMissed] = useState<
-    Partial<Record<NoteId, number>>
-  >({});
-  const [finished, setFinished] = useState(false);
-
+  const [missed, setMissed] = useState<Partial<Record<NoteId, number>>>({});
   const [feedback, setFeedback] = useState(initialFeedback);
-  const [feedbackType, setFeedbackType] =
-    useState<"neutral" | "correct" | "incorrect">("neutral");
-
-  // Remember the latest gesture event so older gestures
-  // are not counted again when Practice Mode becomes active.
+  const [feedbackType, setFeedbackType] = useState<"neutral" | "correct" | "incorrect">("neutral");
   const lastProcessedEvent = useRef(gestureEvent);
 
-  const sequence = sequences[sequenceIndex];
-
-  const target: NoteId =
-    exerciseType === "single"
-      ? noteIds[targetIndex]
-      : sequence[stepIndex];
-
-  const totalItems =
-    exerciseType === "single" ? noteIds.length : sequences.length;
-
+  const finished = targetIndex >= noteIds.length;
+  const target = noteIds[Math.min(targetIndex, noteIds.length - 1)];
   const accuracy =
-    correct + errors === 0
-      ? 0
-      : Math.round((correct / (correct + errors)) * 100);
+    correct + errors === 0 ? 0 : Math.round((correct / (correct + errors)) * 100);
 
-  const missedNotes = noteIds.filter((id) => missed[id]);
+  const levels = difficulty === "medium" ? MEDIUM_LEVELS : HARD_LEVELS;
+  const levelId = (d: Difficulty, i: number) => `${d}-${i}`;
+  const countPassed = (d: Difficulty, total: number) =>
+    Array.from({ length: total }, (_, i) => levelId(d, i)).filter((id) => passed.includes(id)).length;
+
+  const mediumOpen = passed.includes("easy");
+  const hardOpen = countPassed("medium", MEDIUM_LEVELS.length) === MEDIUM_LEVELS.length;
+
+  // A level opens after the one before it is passed
+  const levelOpen = (i: number) => i === 0 || passed.includes(levelId(difficulty, i - 1));
+
+  function markPassed(id: string, score: number) {
+    if (score < PASS_ACCURACY) return;
+
+    setPassed((current) => {
+      if (current.includes(id)) return current;
+
+      const next = [...current, id];
+
+      try {
+        localStorage.setItem(PROGRESS_KEY, JSON.stringify(next));
+      } catch {
+        // progress is kept only until the page is refreshed
+      }
+
+      return next;
+    });
+  }
 
   useEffect(() => {
-    if (!active || finished) {
-      lastProcessedEvent.current = gestureEvent;
-      return;
-    }
+    if (finished) markPassed("easy", accuracy);
+  }, [finished]);
 
-    if (
-      gestureEvent === 0 ||
-      gestureEvent === lastProcessedEvent.current
-    ) {
-      return;
-    }
-
+  useEffect(() => {
+    if (gestureEvent === lastProcessedEvent.current) return;
     lastProcessedEvent.current = gestureEvent;
 
-    if (detectedNote === null) {
-      return;
-    }
+    if (!active || difficulty !== "easy" || finished || detectedNote === null) return;
 
-    const expected = target;
-
-    // Record the response, then move on (paper section 3.2.3.2).
-    if (detectedNote === expected) {
-      setCorrect((value) => value + 1);
+    if (detectedNote === target) {
+      setCorrect(correct + 1);
       setFeedbackType("correct");
-      setFeedback(`Correct! You performed ${NOTES[expected].name}.`);
+      setFeedback(`Correct! You performed ${NOTES[target].name}.`);
     } else {
-      setErrors((value) => value + 1);
-      setMissed((value) => ({
-        ...value,
-        [expected]: (value[expected] ?? 0) + 1,
-      }));
+      setErrors(errors + 1);
+      setMissed({ ...missed, [target]: (missed[target] ?? 0) + 1 });
       setFeedbackType("incorrect");
       setFeedback(
-        `Incorrect. You performed ${NOTES[detectedNote].name}, but the target was ${NOTES[expected].name}.`
+        `Incorrect. You performed ${NOTES[detectedNote].name}, but the target was ${NOTES[target].name}.`
       );
     }
 
-    if (exerciseType === "single") {
-      setCompleted((value) => value + 1);
-
-      if (targetIndex + 1 >= noteIds.length) {
-        setFinished(true);
-      } else {
-        setTargetIndex(targetIndex + 1);
-      }
-    } else if (stepIndex + 1 >= sequence.length) {
-      setCompleted((value) => value + 1);
-
-      if (sequenceIndex + 1 >= sequences.length) {
-        setFinished(true);
-      } else {
-        setStepIndex(0);
-        setSequenceIndex(sequenceIndex + 1);
-      }
-    } else {
-      setStepIndex(stepIndex + 1);
-    }
-
-    // Process only newly accepted gesture events.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gestureEvent, active]);
+    setTargetIndex(targetIndex + 1);
+  }, [gestureEvent]);
 
   function restart() {
-    lastProcessedEvent.current = gestureEvent;
-
     setTargetIndex(0);
-    setSequenceIndex(0);
-    setStepIndex(0);
-
     setCorrect(0);
     setErrors(0);
-    setCompleted(0);
     setMissed({});
-    setFinished(false);
-
     setFeedback(initialFeedback);
     setFeedbackType("neutral");
   }
 
-  function changeType(type: ExerciseType) {
-    if (type === exerciseType) return;
-
-    setExerciseType(type);
+  function changeDifficulty(next: Difficulty) {
+    setDifficulty(next);
     restart();
+
+    // Start at the first level that is not yet passed
+    const total = next === "medium" ? MEDIUM_LEVELS.length : HARD_LEVELS.length;
+    setLevel(Math.min(countPassed(next, total), total - 1));
+  }
+
+  const selectStyle = {
+    width: "100%",
+    padding: 12,
+    borderRadius: 8,
+    marginTop: 4,
+    background: "#2563eb",
+    color: "#fff",
+    border: "1px solid #38bdf8",
+    fontWeight: 600,
+    cursor: "pointer",
+  };
+  const optionStyle = { background: "#1e293b", color: "#fff" };
+
+  // Button that appears once the current level is passed
+  const currentId = difficulty === "easy" ? "easy" : levelId(difficulty, level);
+  const lastLevel = difficulty !== "easy" && level === levels.length - 1;
+  const nextLabel =
+    difficulty === "easy"
+      ? "Proceed to Medium"
+      : !lastLevel
+        ? `Proceed to Level ${level + 2}`
+        : difficulty === "medium"
+          ? "Proceed to Hard"
+          : null; // nothing comes after the last Hard level
+
+  function goNext() {
+    if (difficulty === "easy") changeDifficulty("medium");
+    else if (!lastLevel) setLevel(level + 1);
+    else changeDifficulty("hard");
   }
 
   return (
-    <section className="practice-panel">
+    <section
+      className="practice-panel"
+      style={{ maxHeight: "calc(100vh - 170px)", overflowY: "auto" }}
+    >
       <div className="practice-header">
-        <div>
-          <h2>Practice Mode</h2>
-        </div>
-
-        
+        <h2>Practice Mode</h2>
       </div>
 
-      {/* Exercise selection */}
-      <div className="practice-type-selector">
-        <button
-          className={exerciseType === "single" ? "selected" : ""}
-          onClick={() => changeType("single")}
-          aria-pressed={exerciseType === "single"}
+      <label>
+        Difficulty
+        <select
+          style={selectStyle}
+          value={difficulty}
+          onChange={(event) => changeDifficulty(event.target.value as Difficulty)}
         >
-          Single Notes
-        </button>
+          <option style={optionStyle} value="easy">Easy: Single Notes</option>
+          <option style={optionStyle} value="medium" disabled={!mediumOpen}>
+            {mediumOpen ? "" : "🔒 "}Medium: Note Sequences (
+            {countPassed("medium", MEDIUM_LEVELS.length)}/{MEDIUM_LEVELS.length})
+          </option>
+          <option style={optionStyle} value="hard" disabled={!hardOpen}>
+            {hardOpen ? "" : "🔒 "}Hard: Songs (
+            {countPassed("hard", HARD_LEVELS.length)}/{HARD_LEVELS.length})
+          </option>
+        </select>
+      </label>
 
+      {difficulty !== "easy" && (
+        <label style={{ display: "block", marginTop: 10 }}>
+          Level
+          <select
+            style={selectStyle}
+            value={level}
+            onChange={(event) => setLevel(Number(event.target.value))}
+          >
+            {levels.map((item, i) => (
+              <option style={optionStyle} key={item.title} value={i} disabled={!levelOpen(i)}>
+                {passed.includes(levelId(difficulty, i)) ? "✓ " : levelOpen(i) ? "" : "🔒 "}
+                Level {i + 1}: {item.title}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+
+      <p>Get at least {PASS_ACCURACY}% accuracy to unlock the next level.</p>
+
+      {passed.includes(currentId) && nextLabel && (
         <button
-          className={exerciseType === "sequence" ? "selected" : ""}
-          onClick={() => changeType("sequence")}
-          aria-pressed={exerciseType === "sequence"}
+          onClick={goNext}
+          style={{ ...selectStyle, marginTop: 0, marginBottom: 12 }}
         >
-          Note Sequences
+          {nextLabel} →
         </button>
-      </div>
+      )}
 
-      {finished ? (
-        /* Session summary */
-        <div className="practice-target-card" role="status">
-          <span className="practice-section-label">
-            SESSION SUMMARY
-          </span>
-
-          <h3>{accuracy}%</h3>
-
-          <p>
-            Correct: {correct} · Errors: {errors} · Completed:{" "}
-            {completed} of {totalItems}
-          </p>
-
-          {missedNotes.length === 0 ? (
-            <p>
-              {errors === 0 && completed === totalItems
-                ? "Great job! You made no mistakes."
-                : "No missed notes in this session."}
-            </p>
-          ) : (
-            <div style={{ textAlign: "left", marginTop: 16 }}>
-              <strong>Notes to review</strong>
-              <ul style={{ paddingLeft: 20, lineHeight: 1.7 }}>
-                {missedNotes.map((id) => (
-                  <li key={id}>
-                    <strong>{NOTES[id].name}</strong> (missed{" "}
-                    {missed[id]}×): {gestureInstructions[id]}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
+      {difficulty !== "easy" ? (
+        <SongPractice
+          key={levelId(difficulty, level)}
+          song={levels[level]}
+          onFinish={(score) => markPassed(levelId(difficulty, level), score)}
+          detectedNote={detectedNote}
+          gestureEvent={gestureEvent}
+          active={active}
+        />
       ) : (
         <>
-          {/* Target note */}
           <div className="practice-target-card">
-            <span className="practice-section-label">
-              YOUR TARGET NOTE
-            </span>
-
-            <h3>{NOTES[target].name}</h3>
+            {finished ? (
+              <div role="status">
+                <span className="practice-section-label">SESSION SUMMARY</span>
+                <h3>{accuracy}%</h3>
+                <p>{accuracy >= PASS_ACCURACY ? "Passed! Medium is unlocked." : "Not passed yet. Try again."}</p>
+                <ul style={{ textAlign: "left" }}>
+                  {noteIds.filter((id) => missed[id]).map((id) => (
+                    <li key={id}>
+                      <strong>{NOTES[id].name}</strong>: {gestureInstructions[id]}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <>
+                <span className="practice-section-label">YOUR TARGET NOTE</span>
+                <h3>{NOTES[target].name}</h3>
+                <p>Note {targetIndex + 1} of {noteIds.length}</p>
+              </>
+            )}
           </div>
 
-          {/* Sequence progress */}
-          {exerciseType === "sequence" && (
-            <div className="practice-sequence">
-              <div className="practice-sequence-heading">
-                <span>
-                  Sequence {sequenceIndex + 1} of {sequences.length}
-                </span>
-                <span>
-                  Step {stepIndex + 1} of {sequence.length}
-                </span>
-              </div>
-
-              <div className="practice-sequence-notes">
-                {sequence.map((note, index) => (
-                  <span
-                    key={`${sequenceIndex}-${index}`}
-                    className={`practice-sequence-note ${
-                      index < stepIndex
-                        ? "completed"
-                        : index === stepIndex
-                          ? "current"
-                          : ""
-                    }`}
-                  >
-                    {NOTES[note].name}
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Live feedback */}
-          <div
-            className={`practice-feedback ${feedbackType}`}
-            role="status"
-            aria-live="polite"
-          >
-            <span className="practice-feedback-icon">
-              {feedbackType === "correct"
-                ? "✓"
-                : feedbackType === "incorrect"
-                  ? "!"
-                  : "◎"}
-            </span>
-
+          <div className={`practice-feedback ${feedbackType}`} role="status" aria-live="polite">
             <span>{feedback}</span>
           </div>
 
-          {/* Performance statistics */}
-          <div className="practice-statistics">
-            <div className="practice-stat-card">
-              <span>Correct</span>
-              <strong>{correct}</strong>
-            </div>
+          <p>Correct: {correct} · Errors: {errors} · Accuracy: {accuracy}%</p>
 
-            <div className="practice-stat-card">
-              <span>Errors</span>
-              <strong>{errors}</strong>
-            </div>
-
-            <div className="practice-stat-card">
-              <span>Completed</span>
-              <strong>
-                {completed}/{totalItems}
-              </strong>
-            </div>
-          </div>
-
-          {/* Accuracy */}
-          <div className="practice-accuracy">
-            <div className="practice-accuracy-heading">
-              <span>Practice Accuracy</span>
-              <strong>{accuracy}%</strong>
-            </div>
-
-            <div className="practice-progress-track">
-              <div
-                className="practice-progress-fill"
-                style={{ width: `${accuracy}%` }}
-              />
-            </div>
-          </div>
+          <button className="practice-restart-button" onClick={restart}>
+            ↻ Restart Practice
+          </button>
         </>
       )}
-
-      {/* Restart */}
-      <button
-        className="practice-restart-button"
-        onClick={restart}
-      >
-        ↻ Restart Practice
-      </button>
     </section>
   );
 }

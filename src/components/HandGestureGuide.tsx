@@ -1,8 +1,11 @@
-
 import type { NoteId } from "../lib/notes";
 
 type HandGestureGuideProps = {
-  note: NoteId;
+  note?: NoteId;
+  /** Override which fingers are raised (0 = Thumb ... 4 = Pinky). */
+  raised?: number[];
+  /** Mirror the drawing: off = thumb on the right, on = thumb on the left. */
+  mirror?: boolean;
 };
 
 const raisedFingers: Record<NoteId, number[]> = {
@@ -16,26 +19,29 @@ const raisedFingers: Record<NoteId, number[]> = {
   highDo: [4],
 };
 
-const fingerNames = [
-  "Thumb",
-  "Index",
-  "Middle",
-  "Ring",
-  "Pinky",
+const fingerNames = ["Thumb", "Index", "Middle", "Ring", "Pinky"];
+
+// Palm facing the camera, thumb on the right (unmirrored).
+// Each digit grows from a base point hidden under the palm.
+// angle = tilt from vertical in degrees (positive leans right).
+const DIGITS = [
+  { bx: 172, by: 202, angle: 55, raisedLen: 74, foldedLen: 30, w: 28 }, // thumb
+  { bx: 166, by: 156, angle: 4, raisedLen: 100, foldedLen: 24, w: 26 }, // index
+  { bx: 138, by: 154, angle: 0, raisedLen: 112, foldedLen: 24, w: 26 }, // middle
+  { bx: 110, by: 156, angle: -5, raisedLen: 100, foldedLen: 24, w: 26 }, // ring
+  { bx: 82, by: 164, angle: -12, raisedLen: 78, foldedLen: 22, w: 26 }, // pinky
 ];
+
+// Thumb first (behind), then pinky to index so the outlines overlap neatly.
+const DRAW_ORDER = [0, 4, 3, 2, 1];
 
 export default function HandGestureGuide({
   note,
+  raised: raisedOverride,
+  mirror = false,
 }: HandGestureGuideProps) {
-  const raised = raisedFingers[note];
-
-  const fingers = [
-    { x: 46, y: 132, rotation: -42, length: 67 },
-    { x: 86, y: 78, rotation: -5, length: 93 },
-    { x: 124, y: 60, rotation: 0, length: 111 },
-    { x: 163, y: 76, rotation: 5, length: 96 },
-    { x: 199, y: 109, rotation: 13, length: 70 },
-  ];
+  const raised = raisedOverride ?? (note ? raisedFingers[note] : []) ?? [];
+  const caption = raised.map((index) => fingerNames[index]).join(", ");
 
   return (
     <div className="hand-gesture-guide">
@@ -43,60 +49,85 @@ export default function HandGestureGuide({
         <svg
           viewBox="0 0 250 280"
           role="img"
-          aria-label={`Hand gesture diagram for ${note}`}
+          aria-label={`Hand gesture. Raise: ${caption}`}
           className="hand-gesture-svg"
         >
-          {/* Palm */}
-          <rect
-            x="67"
-            y="132"
-            width="125"
-            height="115"
-            rx="38"
-            fill="#334155"
-            stroke="#64748b"
-            strokeWidth="3"
-          />
+          <g
+            transform={
+              mirror
+                ? "translate(250 0) scale(-1 1) translate(-20 0)"
+                : "translate(-20 0)"
+            }
+          >
+            {/* Thumb and fingers (behind the palm) */}
+            {DRAW_ORDER.map((index) => {
+              const d = DIGITS[index];
+              const isRaised = raised.includes(index);
+              const len = isRaised ? d.raisedLen : d.foldedLen;
+              const rad = (d.angle * Math.PI) / 180;
+              const x2 = d.bx + len * Math.sin(rad);
+              const y2 = d.by - len * Math.cos(rad);
 
-          {/* Fingers */}
-          {fingers.map((finger, index) => {
-            const isRaised = raised.includes(index);
-            const length = isRaised ? finger.length : 35;
+              return (
+                <g key={fingerNames[index]}>
+                  {/* outline */}
+                  <line
+                    x1={d.bx}
+                    y1={d.by}
+                    x2={x2}
+                    y2={y2}
+                    stroke={isRaised ? "#7dd3fc" : "#64748b"}
+                    strokeWidth={d.w + 4}
+                    strokeLinecap="round"
+                  />
+                  {/* fill */}
+                  <line
+                    x1={d.bx}
+                    y1={d.by}
+                    x2={x2}
+                    y2={y2}
+                    stroke={isRaised ? "#38bdf8" : "#475569"}
+                    strokeWidth={d.w}
+                    strokeLinecap="round"
+                  />
+                </g>
+              );
+            })}
 
-            return (
-              <g
-                key={fingerNames[index]}
-                transform={`rotate(
-                  ${finger.rotation}
-                  ${finger.x}
-                  ${finger.y + 70}
-                )`}
-              >
-                <rect
-                  x={finger.x - 13}
-                  y={finger.y + finger.length - length}
-                  width="26"
-                  height={length + 35}
-                  rx="13"
-                  fill={isRaised ? "#38bdf8" : "#475569"}
-                  stroke={isRaised ? "#7dd3fc" : "#64748b"}
-                  strokeWidth="2"
-                />
-              </g>
-            );
-          })}
+            {/* Palm: wide at the knuckles, narrowing toward the wrist */}
+            <path
+              d="M 62 156 Q 62 132 88 132 L 162 132 Q 188 132 188 156
+                 L 184 196 Q 180 222 160 232 L 92 232 Q 72 222 68 196 Z"
+              fill="#334155"
+              stroke="#64748b"
+              strokeWidth="3"
+              strokeLinejoin="round"
+            />
 
-          {/* Wrist */}
-          <rect
-            x="98"
-            y="226"
-            width="64"
-            height="39"
-            rx="10"
-            fill="#334155"
-            stroke="#64748b"
-            strokeWidth="3"
-          />
+            {/* Wrist */}
+            <rect
+              x="96"
+              y="226"
+              width="62"
+              height="30"
+              rx="8"
+              fill="#334155"
+              stroke="#64748b"
+              strokeWidth="3"
+            />
+
+            {/* Cuff */}
+            <rect
+              x="86"
+              y="252"
+              width="82"
+              height="24"
+              rx="6"
+              fill="#334155"
+              stroke="#64748b"
+              strokeWidth="3"
+            />
+          </g>
         </svg>
       </div>
 
@@ -112,9 +143,7 @@ export default function HandGestureGuide({
         </span>
       </div>
 
-      <p className="hand-gesture-caption">
-        Raise: {raised.map((index) => fingerNames[index]).join(", ")}
-      </p>
+      <p className="hand-gesture-caption">Raise: {caption}</p>
     </div>
   );
 }
