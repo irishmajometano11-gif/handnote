@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 
 import { NOTES, type NoteId } from "../lib/notes";
 import {
@@ -49,6 +49,23 @@ const WARNING_MS = 9 * 60 * 1000 + 30 * 1000; // 9:30
 const MAX_HOLD_MS = 15000; // sustain limit per note
 const CHORD_WINDOW_MS = 350; // notes started within this time play together
 const STORAGE_KEY = "handnote-saved-compositions";
+
+// A breath mark is a silent step (no notes) that lasts half a beat, so it
+// follows the tempo. Pressing the button twice gives a one-beat pause.
+const BREATH_BEATS = 0.5;
+const MAX_BREATH_IN_ROW = 5; // most breath marks allowed one after another
+
+// How many breath marks would be in a row if one is inserted after "index"
+function breathRunAround(steps: CompositionStep[], index: number): number {
+  let run = 0;
+  for (let k = index; k >= 0 && isBreath(steps[k]); k--) run++;
+  for (let k = index + 1; k < steps.length && isBreath(steps[k]); k++) run++;
+  return run;
+}
+
+function isBreath(step: CompositionStep): boolean {
+  return step.notes.length === 0;
+}
 
 // localStorage holds about 5 million characters in most browsers
 const STORAGE_LIMIT = 5 * 1024 * 1024;
@@ -120,12 +137,23 @@ function normalizeSteps(
 
       const step = item as { notes?: unknown; beats?: unknown };
 
-      if (
-        !Array.isArray(step.notes) ||
-        step.notes.length === 0 ||
-        step.notes.length > 64
-      ) {
+      if (!Array.isArray(step.notes) || step.notes.length > 64) {
         return null;
+      }
+
+      // A breath mark has no notes and a short length
+      if (step.notes.length === 0) {
+        if (
+          typeof step.beats !== "number" ||
+          !Number.isFinite(step.beats) ||
+          step.beats <= 0 ||
+          step.beats > 8
+        ) {
+          return null;
+        }
+
+        steps.push({ notes: [], beats: step.beats });
+        continue;
       }
 
       const notes: PlayedNote[] = [];
@@ -220,6 +248,8 @@ function copySteps(steps: CompositionStep[]): CompositionStep[] {
 
 // "Do + High Mi", "Do ×2"
 function describeStep(step: CompositionStep): string {
+  if (isBreath(step)) return "Breath mark ( , )";
+
   return Array.from(countNotes(step.notes).values())
     .map(({ note, count }) =>
       count > 1 ? `${noteLabel(note)} ×${count}` : noteLabel(note)
@@ -582,9 +612,15 @@ export default function CompositionMode({
     const step = steps[index];
     const beatMs = (60 / tempoRef.current) * 1000;
 
-    // Same ring time as the downloaded WAV
+    // A breath mark is not a cut: the note before it keeps ringing and fades
+    // naturally through the breath, so it sounds like a breath and not a stop
+    let ringBeats = step.beats;
+    for (let k = index + 1; k < steps.length && isBreath(steps[k]); k++) {
+      ringBeats += steps[k].beats;
+    }
+
     const ringSeconds = Math.max(
-      (step.beats * beatMs) / 1000,
+      (ringBeats * beatMs) / 1000,
       PIANO.shortSeconds
     );
 
@@ -679,15 +715,92 @@ export default function CompositionMode({
     setMessage(
       melodyRef.current.length > 0
         ? "Recording resumed. New notes are added to the end."
-        : "Recording active. Show thumbs up to start recognition. One hand shows a note; the other hand sets the pitch (thumb + index = higher, thumb + index + middle = lower)."
+        : "Recording active. Show 👍 to start recognition. One hand shows a note; the other hand sets the pitch (thumb + index = higher, thumb + index + middle = lower)."
     );
   }
 
   function undoNote() {
     stopPlayback(true);
 
+    const last = melodyRef.current[melodyRef.current.length - 1];
     updateMelody(melodyRef.current.slice(0, -1));
-    setMessage("Last note removed.");
+    setMessage(
+      last && isBreath(last) ? "Last breath mark removed." : "Last note removed."
+    );
+  }
+
+  // Inserts a breath mark right after the step at the given position.
+  // Recording is not interrupted, so the composer can keep making gestures.
+  function insertBreathAfter(index: number) {
+    if (playing) stopPlayback(true);
+
+    const steps = melodyRef.current;
+
+    if (breathRunAround(steps, index) >= MAX_BREATH_IN_ROW) {
+      setMessage(`You can add up to ${MAX_BREATH_IN_ROW} breath marks in a row.`);
+      return;
+    }
+
+    const beatMs = 60000 / tempoRef.current;
+    const used = compositionMs(steps, tempoRef.current);
+
+    if (MAX_COMPOSITION_MS - used < BREATH_BEATS * beatMs - 1e-6) {
+      setMessage("The 10:00 limit is reached. No room for a breath mark.");
+      return;
+    }
+
+    updateMelody([
+      ...steps.slice(0, index + 1),
+      { notes: [], beats: BREATH_BEATS },
+      ...steps.slice(index + 1),
+    ]);
+    setMessage(`Breath mark added after step ${index + 1}.`);
+  }
+
+  // Removes one breath mark from the melody
+  function removeBreathAt(index: number) {
+    if (playing) stopPlayback(true);
+
+    const steps = melodyRef.current;
+    if (!steps[index] || !isBreath(steps[index])) return;
+
+    updateMelody([...steps.slice(0, index), ...steps.slice(index + 1)]);
+    setMessage("Breath mark removed.");
+  }
+
+  // Adds a short silent pause (breath mark) at the end of the melody
+  function addBreathMark() {
+    if (playing) stopPlayback(true);
+
+    // Save any note that is still being held so the order stays correct
+    if (recordingRef.current) finishPending();
+
+    const beatMs = 60000 / tempoRef.current;
+    const used = compositionMs(melodyRef.current, tempoRef.current);
+
+    if (melodyRef.current.length === 0) {
+      setMessage("Add at least one note before a breath mark.");
+      return;
+    }
+
+    if (
+      breathRunAround(melodyRef.current, melodyRef.current.length - 1) >=
+      MAX_BREATH_IN_ROW
+    ) {
+      setMessage(`You can add up to ${MAX_BREATH_IN_ROW} breath marks in a row.`);
+      return;
+    }
+
+    if (MAX_COMPOSITION_MS - used < BREATH_BEATS * beatMs - 1e-6) {
+      setMessage("The 10:00 limit is reached. No room for a breath mark.");
+      return;
+    }
+
+    updateMelody([
+      ...melodyRef.current,
+      { notes: [], beats: BREATH_BEATS },
+    ]);
+    setMessage("Breath mark added. Press it again for a longer pause.");
   }
 
   function clearMelody() {
@@ -792,6 +905,7 @@ export default function CompositionMode({
 
     if (persistCompositions(updated)) {
       setCurrentCompositionId(composition.id);
+      setCompositionName(""); // clear the name box after saving
       setMessage(`"${name}" saved successfully.`);
     }
   }
@@ -1031,7 +1145,12 @@ export default function CompositionMode({
       <div className="composition-timeline">
         <div className="composition-section-heading">
           <h3>My Melody</h3>
-          <span>{melody.length} notes</span>
+          <span>
+            {melody.filter((step) => !isBreath(step)).length} notes
+            {melody.some(isBreath)
+              ? ` · ${melody.filter(isBreath).length} breath`
+              : ""}
+          </span>
         </div>
 
         {melody.length === 0 ? (
@@ -1042,18 +1161,74 @@ export default function CompositionMode({
         ) : (
           <div className="composition-notes">
             {melody.map((step, index) => (
-              <div
-                key={index}
-                className={`composition-note ${
-                  playing && index === playIndex ? "playing" : ""
-                }`}
-              >
-                <small>
-                  {index + 1}
-                  {step.beats > 1 ? ` · ${step.beats} beats` : ""}
-                </small>
-                <strong>{describeStep(step)}</strong>
-              </div>
+              <Fragment key={index}>
+                <div
+                  className={`composition-note ${
+                    isBreath(step) ? "breath" : ""
+                  } ${playing && index === playIndex ? "playing" : ""}`}
+                >
+                  <small>
+                    {index + 1}
+                    {step.beats > 1 ? ` · ${step.beats} beats` : ""}
+                  </small>
+                  <strong>{isBreath(step) ? "," : describeStep(step)}</strong>
+                  {isBreath(step) && (
+                    <button
+                      type="button"
+                      title="Remove this breath mark"
+                      aria-label={`Remove breath mark ${index + 1}`}
+                      onClick={() => removeBreathAt(index)}
+                      style={{
+                        width: "auto",
+                        height: "auto",
+                        minWidth: 0,
+                        margin: 0,
+                        padding: "0 2px",
+                        border: "none",
+                        background: "transparent",
+                        boxShadow: "none",
+                        color: "inherit",
+                        fontSize: 11,
+                        lineHeight: 1,
+                        opacity: 0.7,
+                        cursor: "pointer",
+                      }}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+
+                {/* "+" after a note adds a breath mark right after it */}
+                {!(melody[index + 1] && isBreath(melody[index + 1])) &&
+                  breathRunAround(melody, index) < MAX_BREATH_IN_ROW && (
+                    <button
+                      type="button"
+                      title="Add a breath mark here"
+                      aria-label={`Add a breath mark after step ${index + 1}`}
+                      onClick={() => insertBreathAfter(index)}
+                      style={{
+                        alignSelf: "center",
+                        width: "auto",
+                        height: "auto",
+                        minWidth: 0,
+                        padding: "0 3px",
+                        margin: 0,
+                        border: "none",
+                        background: "transparent",
+                        boxShadow: "none",
+                        borderRadius: 0,
+                        fontSize: 14,
+                        lineHeight: 1,
+                        color: "inherit",
+                        opacity: 0.6,
+                        cursor: "pointer",
+                      }}
+                    >
+                      +
+                    </button>
+                  )}
+              </Fragment>
             ))}
           </div>
         )}
@@ -1083,6 +1258,12 @@ export default function CompositionMode({
           <span>Slow · {minTempo} BPM</span>
           <span>Fast · 1000 BPM</span>
         </div>
+
+        {recording && (
+          <small style={{ opacity: 0.7 }}>
+            Tempo is locked while recording.
+          </small>
+        )}
       </div>
 
       {/* Playback controls */}
@@ -1113,7 +1294,17 @@ export default function CompositionMode({
       {/* Edit controls */}
       <div className="composition-edit-controls">
         <button onClick={undoNote} disabled={!melody.length}>
-          ↶ Undo Last Note
+          ↶ Undo Last
+        </button>
+
+        <button
+          onClick={addBreathMark}
+          disabled={
+            !melody.length ||
+            breathRunAround(melody, melody.length - 1) >= MAX_BREATH_IN_ROW
+          }
+        >
+          Breath Mark ( , )
         </button>
 
         <button onClick={clearMelody} disabled={!melody.length}>
@@ -1220,7 +1411,7 @@ export default function CompositionMode({
                   <strong>{composition.name}</strong>
 
                   <span>
-                    {composition.steps.length} notes ·{" "}
+                    {composition.steps.filter((step) => !isBreath(step)).length} notes ·{" "}
                     {composition.tempo} BPM
                   </span>
 

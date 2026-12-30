@@ -3,10 +3,12 @@ import { useEffect, useRef, useState } from "react";
 import HandTracker from "./components/HandTracker";
 import LearnMode from "./components/LearnMode";
 import PracticeMode from "./components/PracticeMode";
+import ListenMode from "./components/ListenMode";
 import CompositionMode from "./components/CompositionMode";
 import HomePage from "./components/HandNoteLanding";
 import HowItWorksPage from "./components/HowItWorksPage";
 import About from "./components/AboutPage";
+import Assessment, { testStatus } from "./components/Assessment";
 
 import {
   enableAudio,
@@ -16,8 +18,9 @@ import {
 } from "./lib/audio";
 import { type NoteId } from "./lib/notes";
 
-// "learn" and "practice" are the two steps of one feature: Learn & Practice
-type Mode = "home" | "how" | "about" | "learn" | "practice" | "composition";
+// "learn", "practice" and "listen" are the steps of one feature: Learn & Practice
+// "test" is the pre-test and post-test page
+type Mode = "home" | "how" | "about" | "test" | "learn" | "practice" | "listen" | "composition";
 
 export default function App() {
   const [mode, setMode] = useState<Mode>("home");
@@ -29,6 +32,14 @@ export default function App() {
   const [targetNote, setTargetNote] = useState<NoteId>("do");
   const [targetOctave, setTargetOctave] = useState<Octave>(0);
   const [gestureEvent, setGestureEvent] = useState(0);
+
+  // Which test was opened automatically ("Tests" button = null)
+  const [autoTest, setAutoTest] = useState<"pre" | "post" | null>(null);
+  const usedPracticeRef = useRef(false);
+
+  // Post-test pop-up: the screen the user wanted to open, and where to go afterwards
+  const [postPrompt, setPostPrompt] = useState<Mode | null>(null);
+  const [afterPostTest, setAfterPostTest] = useState<Mode>("composition");
 
   // Notes currently held by the hands (Composition mode)
   const [activeNotes, setActiveNotes] = useState<PlayedNote[]>([]);
@@ -72,6 +83,10 @@ export default function App() {
     window.scrollTo({ top: 0 });
   }, [mode]);
 
+  useEffect(() => {
+    if (mode === "practice" || mode === "listen") usedPracticeRef.current = true;
+  }, [mode]);
+
   // Start Learning button
   function handleStartLearning() {
     // Make sure sound is on before the learning screen opens
@@ -79,16 +94,47 @@ export default function App() {
       console.error("Failed to enable sound:", error);
     });
 
+    // The pre-test opens first
+    if (!testStatus().pre) {
+      setAutoTest("pre");
+      setMode("test");
+      return;
+    }
+
     setLearningStarted(true);
     setMode("learn");
   }
 
   function handleNavigate(nextMode: Mode) {
     const isLearningMode =
-      nextMode === "learn" || nextMode === "practice" || nextMode === "composition";
+      nextMode === "learn" ||
+      nextMode === "practice" ||
+      nextMode === "listen" ||
+      nextMode === "composition";
 
     // Prevent access to learning modes before starting
     if (isLearningMode && !learningStarted) return;
+
+    // Leaving Learn & Practice: offer the post-test
+    const leaving =
+      (mode === "learn" || mode === "practice" || mode === "listen") &&
+      nextMode !== "learn" &&
+      nextMode !== "practice" &&
+      nextMode !== "listen";
+    const status = testStatus();
+
+    if (
+      leaving &&
+      usedPracticeRef.current &&
+      status.pre &&
+      !status.post
+    ) {
+      // Ask with the pop-up (see the end of this file) instead of a plain browser box
+      setPostPrompt(nextMode);
+      return;
+    }
+
+    if (nextMode === "test") setAutoTest(null);
 
     setMode(nextMode);
   }
@@ -107,9 +153,11 @@ export default function App() {
   }
 
   const isHome = mode === "home";
-  // Home, How it works and About share the landing-style header
-  const isLanding = mode === "home" || mode === "how" || mode === "about";
-  const isLearnPractice = mode === "learn" || mode === "practice";
+  // Home, How it works, About and Tests share the landing-style header
+  // (no camera on these pages)
+  const isLanding =
+    mode === "home" || mode === "how" || mode === "about" || mode === "test";
+  const isLearnPractice = mode === "learn" || mode === "practice" || mode === "listen";
 
   // Correct = right note AND right pitch
   const isCorrect = detectedNote === targetNote && detectedOctave === targetOctave;
@@ -158,6 +206,8 @@ export default function App() {
                 {navButton("Compose", "composition")}
               </>
             )}
+
+            {navButton("Tests", "test")}
           </nav>
         </header>
       </div>
@@ -177,6 +227,28 @@ export default function App() {
       {mode === "how" && <HowItWorksPage />}
 
       {mode === "about" && <About />}
+
+      {mode === "test" && (
+        <Assessment
+          key={autoTest ?? "manual"}
+          autoType={autoTest}
+          onContinue={() => {
+            const wasPreTest = autoTest === "pre";
+            setAutoTest(null);
+
+            // After the pre-test go to learning; after the post-test go back to
+            // the screen the user wanted (Compose)
+            if (wasPreTest && testStatus().pre) {
+              setLearningStarted(true);
+              setMode("learn");
+            } else if (autoTest === "post") {
+              setMode(afterPostTest);
+            } else {
+              setMode("home");
+            }
+          }}
+        />
+      )}
 
       {/* LEARNING DASHBOARD */}
       {!isLanding && learningStarted && (
@@ -223,7 +295,7 @@ export default function App() {
             {/* LEARN & PRACTICE: choose the step */}
             {isLearnPractice && (
               <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
-                {(["learn", "practice"] as const).map((step) => (
+                {(["learn", "practice", "listen"] as const).map((step) => (
                   <button
                     key={step}
                     type="button"
@@ -240,7 +312,7 @@ export default function App() {
                       cursor: "pointer",
                     }}
                   >
-                    {step === "learn" ? "1. Learn" : "2. Practice"}
+                    {step === "learn" ? "1. Learn" : step === "practice" ? "2. Practice" : "3. Listen & Guess"}
                   </button>
                 ))}
               </div>
@@ -254,8 +326,18 @@ export default function App() {
             <div style={{ display: mode === "practice" ? "block" : "none" }}>
               <PracticeMode
                 detectedNote={detectedNote}
+                detectedOctave={detectedOctave}
                 gestureEvent={gestureEvent}
                 active={mode === "practice"}
+              />
+            </div>
+
+            <div style={{ display: mode === "listen" ? "block" : "none" }}>
+              <ListenMode
+                detectedNote={detectedNote}
+                detectedOctave={detectedOctave}
+                gestureEvent={gestureEvent}
+                active={mode === "listen"}
               />
             </div>
 
@@ -264,6 +346,91 @@ export default function App() {
             </div>
           </section>
         </main>
+      )}
+
+      {/* POST-TEST POP-UP (shown when leaving Learn & Practice) */}
+      {postPrompt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="post-test-title"
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 1000,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 16,
+            background: "rgba(2, 6, 23, 0.7)",
+            backdropFilter: "blur(6px)",
+          }}
+        >
+          <div
+            style={{
+              width: "100%",
+              maxWidth: 440,
+              padding: 28,
+              borderRadius: 18,
+              color: "#e2e8f0",
+              textAlign: "center",
+              background: "linear-gradient(160deg, rgba(30,41,59,0.95), rgba(15,23,42,0.95))",
+              border: "1px solid rgba(56, 189, 248, 0.45)",
+              boxShadow: "0 20px 60px rgba(0,0,0,0.5)",
+            }}
+          >
+            <h2 id="post-test-title" style={{ margin: "0 0 10px", color: "#fff", fontSize: 22 }}>
+              Finished practicing?
+            </h2>
+            <p style={{ margin: "0 0 22px", lineHeight: 1.5, color: "#cbd5e1" }}>
+              Take the post-test now to see how much you learned. When you finish it, you
+              will continue to {postPrompt === "composition" ? "Composition mode" : "the page you chose"}.
+            </p>
+            <div style={{ display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setAfterPostTest(postPrompt);
+                  setPostPrompt(null);
+                  setAutoTest("post");
+                  setMode("test");
+                }}
+                style={{
+                  padding: "10px 20px",
+                  borderRadius: 10,
+                  border: "none",
+                  background: "#2563eb",
+                  color: "#fff",
+                  fontWeight: 700,
+                  fontSize: 15,
+                  cursor: "pointer",
+                }}
+              >
+                Take Post-Test
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = postPrompt;
+                  setPostPrompt(null);
+                  setMode(next);
+                }}
+                style={{
+                  padding: "10px 20px",
+                  borderRadius: 10,
+                  border: "1px solid rgba(148, 163, 184, 0.5)",
+                  background: "transparent",
+                  color: "#e2e8f0",
+                  fontWeight: 600,
+                  fontSize: 15,
+                  cursor: "pointer",
+                }}
+              >
+                Skip for Now
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

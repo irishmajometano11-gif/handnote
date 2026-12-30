@@ -35,19 +35,31 @@ export default function LearnMode({ onTargetChange }: LearnModeProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedNote, octave]);
 
+  // Clicking a note selects it and plays it at the chosen pitch
+  async function chooseNote(id: NoteId) {
+    setSelectedNote(id);
+
+    try {
+      await enableAudio();
+      playNote(id, octave);
+    } catch (error) {
+      console.error("Unable to play the note:", error);
+    }
+  }
+
   return (
     <section className="learning-panel">
       <div className="learning-header">
         <h2>Learn Mode</h2>
       </div>
 
-      {/* Note selection */}
+      {/* Note selection: clicking a note also plays its sound */}
       <div className="note-grid">
         {(Object.keys(NOTES) as NoteId[]).map((id) => (
           <button
             key={id}
             className={`note-button ${selectedNote === id ? "selected" : ""}`}
-            onClick={() => setSelectedNote(id)}
+            onClick={() => chooseNote(id)}
             aria-pressed={selectedNote === id}
           >
             {NOTES[id].name}
@@ -115,16 +127,6 @@ export default function LearnMode({ onTargetChange }: LearnModeProps) {
             )}
           </div>
         </div>
-
-        <button
-          className="play-note-button"
-          onClick={async () => {
-            await enableAudio();
-            playNote(selectedNote, octave);
-          }}
-        >
-          ▶ Play {noteLabel(played)} Sound
-        </button>
       </div>
     </section>
   );

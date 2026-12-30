@@ -1,17 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import { NOTES, type NoteId } from "../lib/notes";
-import { MEDIUM_LEVELS, HARD_LEVELS } from "../lib/songs";
+import { MEDIUM_LEVELS, HARD_LEVELS, PASS_ACCURACY } from "../lib/songs";
+import type { Octave } from "../lib/audio";
 import SongPractice from "./SongPractice";
+import HandGestureGuide from "./HandGestureGuide";
 
 type PracticeModeProps = {
   detectedNote: NoteId | null;
+  detectedOctave: Octave;
   gestureEvent: number;
   active: boolean;
 };
 
 type Difficulty = "easy" | "medium" | "hard";
 
-const PASS_ACCURACY = 80;
+// Testing switch: true opens every level. Set it to false before participants use the system.
+const UNLOCK_ALL = true;
+
 const PROGRESS_KEY = "handnote-levels-passed";
 const noteIds = Object.keys(NOTES) as NoteId[];
 
@@ -37,7 +42,7 @@ function readPassed(): string[] {
   }
 }
 
-export default function PracticeMode({ detectedNote, gestureEvent, active }: PracticeModeProps) {
+export default function PracticeMode({ detectedNote, detectedOctave, gestureEvent, active }: PracticeModeProps) {
   const [difficulty, setDifficulty] = useState<Difficulty>("easy");
   const [level, setLevel] = useState(0);
   const [passed, setPassed] = useState<string[]>(readPassed);
@@ -53,19 +58,21 @@ export default function PracticeMode({ detectedNote, gestureEvent, active }: Pra
 
   const finished = targetIndex >= noteIds.length;
   const target = noteIds[Math.min(targetIndex, noteIds.length - 1)];
-  const accuracy =
-    correct + errors === 0 ? 0 : Math.round((correct / (correct + errors)) * 100);
+  const attempts = correct + errors;
+  const accuracy = attempts === 0 ? 0 : Math.round((correct / attempts) * 100);
 
   const levels = difficulty === "medium" ? MEDIUM_LEVELS : HARD_LEVELS;
   const levelId = (d: Difficulty, i: number) => `${d}-${i}`;
   const countPassed = (d: Difficulty, total: number) =>
     Array.from({ length: total }, (_, i) => levelId(d, i)).filter((id) => passed.includes(id)).length;
 
-  const mediumOpen = passed.includes("easy");
-  const hardOpen = countPassed("medium", MEDIUM_LEVELS.length) === MEDIUM_LEVELS.length;
+  const mediumOpen = UNLOCK_ALL || passed.includes("easy");
+  const hardOpen =
+    UNLOCK_ALL || countPassed("medium", MEDIUM_LEVELS.length) === MEDIUM_LEVELS.length;
 
   // A level opens after the one before it is passed
-  const levelOpen = (i: number) => i === 0 || passed.includes(levelId(difficulty, i - 1));
+  const levelOpen = (i: number) =>
+    UNLOCK_ALL || i === 0 || passed.includes(levelId(difficulty, i - 1));
 
   function markPassed(id: string, score: number) {
     if (score < PASS_ACCURACY) return;
@@ -99,16 +106,16 @@ export default function PracticeMode({ detectedNote, gestureEvent, active }: Pra
       setCorrect(correct + 1);
       setFeedbackType("correct");
       setFeedback(`Correct! You performed ${NOTES[target].name}.`);
+      setTargetIndex(targetIndex + 1);
     } else {
+      // Stay on the same note so the user can retry
       setErrors(errors + 1);
       setMissed({ ...missed, [target]: (missed[target] ?? 0) + 1 });
       setFeedbackType("incorrect");
       setFeedback(
-        `Incorrect. You performed ${NOTES[detectedNote].name}, but the target was ${NOTES[target].name}.`
+        `Try again. You performed ${NOTES[detectedNote].name}, but the target is ${NOTES[target].name}.`
       );
     }
-
-    setTargetIndex(targetIndex + 1);
   }, [gestureEvent]);
 
   function restart() {
@@ -223,6 +230,7 @@ export default function PracticeMode({ detectedNote, gestureEvent, active }: Pra
           song={levels[level]}
           onFinish={(score) => markPassed(levelId(difficulty, level), score)}
           detectedNote={detectedNote}
+          detectedOctave={detectedOctave}
           gestureEvent={gestureEvent}
           active={active}
         />
@@ -233,25 +241,52 @@ export default function PracticeMode({ detectedNote, gestureEvent, active }: Pra
               <div role="status">
                 <span className="practice-section-label">SESSION SUMMARY</span>
                 <h3>{accuracy}%</h3>
-                <p>{accuracy >= PASS_ACCURACY ? "Passed! Medium is unlocked." : "Not passed yet. Try again."}</p>
-                <ul style={{ textAlign: "left" }}>
-                  {noteIds.filter((id) => missed[id]).map((id) => (
-                    <li key={id}>
-                      <strong>{NOTES[id].name}</strong>: {gestureInstructions[id]}
-                    </li>
-                  ))}
-                </ul>
+                <p>
+                  Attempts: {attempts} · Correct: {correct} · Incorrect: {errors}
+                </p>
+                <p style={{ color: accuracy >= PASS_ACCURACY ? "#4ade80" : "#f87171" }}>
+                  {accuracy >= PASS_ACCURACY
+                    ? "Passed! Medium is unlocked."
+                    : `You need ${PASS_ACCURACY}% to pass. Restart and try again.`}
+                </p>
+
+                {errors > 0 && (
+                  <>
+                    <p>Notes to review:</p>
+                    <ul style={{ textAlign: "left" }}>
+                      {noteIds.filter((id) => missed[id]).map((id) => (
+                        <li key={id}>
+                          <strong>{NOTES[id].name}</strong> ({missed[id]} missed):{" "}
+                          {gestureInstructions[id]}
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
               </div>
             ) : (
               <>
                 <span className="practice-section-label">YOUR TARGET NOTE</span>
                 <h3>{NOTES[target].name}</h3>
                 <p>Note {targetIndex + 1} of {noteIds.length}</p>
+                <HandGestureGuide note={target} />
               </>
             )}
           </div>
 
-          <div className={`practice-feedback ${feedbackType}`} role="status" aria-live="polite">
+          <div
+            className={`practice-feedback ${feedbackType}`}
+            role="status"
+            aria-live="polite"
+            style={{
+              color:
+                feedbackType === "correct"
+                  ? "#4ade80"
+                  : feedbackType === "incorrect"
+                    ? "#f87171"
+                    : undefined,
+            }}
+          >
             <span>{feedback}</span>
           </div>
 

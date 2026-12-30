@@ -57,6 +57,23 @@ const REPEAT_GAP_MS = 350;
 const OFF_WARNING_HOLD_MS = 400; // gesture must be held this long
 const OFF_WARNING_SHOW_MS = 2500; // how long the pop-up stays
 
+// Hand distance. The distance in meters is estimated from the size of the hand
+// in the picture (an approximation, not a measurement). Beyond MAX_DISTANCE_M
+// the system shows "Too far". The maximum is not final: change it after testing.
+const MAX_DISTANCE_M = 3;
+const HAND_LENGTH_M = 0.1; // wrist to middle knuckle, about 10 cm
+const CAMERA_VIEW_HEIGHT_PER_M = 0.73; // picture height covered at 1 m (about 40 degree view)
+
+// distance in meters = K / hand size
+const DEFAULT_K = HAND_LENGTH_M / CAMERA_VIEW_HEIGHT_PER_M;
+const TOO_FAR_HAND_SIZE = DEFAULT_K / MAX_DISTANCE_M;
+
+function estimateMeters(size: number, k: number): number {
+  return k / size;
+}
+
+const NO_HAND_WARNING_MS = 2000; // no hand at all for this long
+
 // Each hand is already smoothed (see below), so these can be small.
 const START_FRAMES = 2; // Composition: frames before a note sounds
 const STOP_FRAMES = 1; // Composition: frames before a note stops
@@ -287,6 +304,9 @@ export default function HandTracker({
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
+  // Width / height of the real camera picture (the box follows it)
+  const [videoAspect, setVideoAspect] = useState(4 / 3);
+
   const [status, setStatus] = useState("Camera not started");
   const [errorMessage, setErrorMessage] = useState("");
   const [handCount, setHandCount] = useState(0);
@@ -301,6 +321,19 @@ export default function HandTracker({
   const [showOffWarning, setShowOffWarning] = useState(false);
   const offAttemptSinceRef = useRef<number | null>(null);
   const warningUntilRef = useRef(0);
+
+  // Range sign: "far" = a hand is seen but is too small, "none" = no hand found
+  const [rangeSign, setRangeSign] = useState<"far" | "none" | null>(null);
+  const rangeSignRef = useRef<"far" | "none" | null>(null);
+  const lastHandSeenRef = useRef(performance.now());
+
+  // Distance meter: size of the biggest hand in the picture (null = no hand)
+  const [handSize, setHandSize] = useState<number | null>(null);
+  const handSizeRef = useRef<number | null>(null);
+
+  // Notice shown when recognition is turned on or off
+  const [notice, setNotice] = useState<"on" | "off" | null>(null);
+  const noticeTimerRef = useRef<number | undefined>(undefined);
 
   // Steady per-hand gestures
   const tracksRef = useRef<Track[]>([]);
@@ -467,6 +500,12 @@ export default function HandTracker({
       recognitionOnRef.current = on;
       setRecognitionOn(on);
 
+      window.clearTimeout(noticeTimerRef.current);
+      setNotice(on ? "on" : "off");
+      setShowOffWarning(false);
+      warningUntilRef.current = 0;
+      noticeTimerRef.current = window.setTimeout(() => setNotice(null), 2000);
+
       if (!on) {
         lastGestureRef.current = null;
         stableCountRef.current = 0;
@@ -572,11 +611,6 @@ export default function HandTracker({
         const ctx = canvas?.getContext("2d") ?? null;
         const drawingUtils = ctx ? new DrawingUtils(ctx) : null;
 
-        if (canvas) {
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
-        }
-
         let lastVideoTime = -1;
         let lastHandCount = -1;
 
@@ -597,21 +631,44 @@ export default function HandTracker({
             }
 
             if (canvas && ctx && drawingUtils) {
-              ctx.clearRect(0, 0, canvas.width, canvas.height);
+              // Keep the drawing layer the same size as the camera picture,
+              // even if the resolution changes while the camera is running
+              // Draw at most 960 px wide: big camera pictures are too heavy
+              // to redraw on every frame
+              const fit = Math.min(1, 960 / video.videoWidth);
+              const width = Math.round(video.videoWidth * fit);
+              const height = Math.round(video.videoHeight * fit);
+
+              if (width > 0 && (canvas.width !== width || canvas.height !== height)) {
+                canvas.width = width;
+                canvas.height = height;
+                setVideoAspect(width / height);
+              }
+
+              // The picture and the landmarks are drawn on the SAME canvas and
+              // mirrored together, so they cannot drift apart
+              const scale = canvas.width / 640; // thicker lines on big pictures
+
+              ctx.save();
+              ctx.translate(canvas.width, 0);
+              ctx.scale(-1, 1);
+              ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
               for (const landmarks of results.landmarks) {
                 drawingUtils.drawConnectors(landmarks, HandLandmarker.HAND_CONNECTIONS, {
                   color: "#2EE6A6",
-                  lineWidth: -1,
+                  lineWidth: 2 * scale,
                 });
 
                 drawingUtils.drawLandmarks(landmarks, {
                   color: "#0B1B4D",
                   fillColor: "#FF6B5B",
-                  lineWidth: -1,
-                  radius: 3,
+                  lineWidth: scale,
+                  radius: 3 * scale,
                 });
               }
+
+              ctx.restore();
             }
 
             // Hands in fair (same-unit) coordinates for all gesture checks
@@ -632,6 +689,48 @@ export default function HandTracker({
             }
 
             handleControlGesture(control);
+
+            // Range sign: tell the user when the hand is too far to be captured
+            {
+              const nowMs = performance.now();
+              let sign: "far" | "none" | null = null;
+
+              if (hands.length > 0) {
+                lastHandSeenRef.current = nowMs;
+
+                const biggest = Math.max(
+                  ...hands.map((hand: { x: number; y: number }[]) => Math.hypot(hand[0].x - hand[9].x, hand[0].y - hand[9].y))
+                );
+
+                if (biggest < TOO_FAR_HAND_SIZE) sign = "far";
+              } else if (nowMs - lastHandSeenRef.current >= NO_HAND_WARNING_MS) {
+                sign = "none";
+              }
+
+              if (sign !== rangeSignRef.current) {
+                rangeSignRef.current = sign;
+                setRangeSign(sign);
+              }
+
+              // Update the meter only when the size changed noticeably
+              const size =
+                hands.length > 0
+                  ? Math.max(
+                      ...hands.map((hand: { x: number; y: number }[]) =>
+                        Math.hypot(hand[0].x - hand[9].x, hand[0].y - hand[9].y)
+                      )
+                    )
+                  : null;
+              const oldSize = handSizeRef.current;
+
+              if (
+                (size === null) !== (oldSize === null) ||
+                (size !== null && oldSize !== null && Math.abs(size - oldSize) > 0.01)
+              ) {
+                handSizeRef.current = size;
+                setHandSize(size);
+              }
+            }
 
             // Recognition OFF: no notes, no sound, nothing captured
             if (!recognitionOnRef.current) {
@@ -733,6 +832,7 @@ export default function HandTracker({
 
     return () => {
       stopped = true;
+      window.clearTimeout(noticeTimerRef.current);
       cancelAnimationFrame(animationId);
       stream?.getTracks().forEach((track) => track.stop());
       landmarker?.close();
@@ -749,8 +849,7 @@ export default function HandTracker({
     margin: 0,
     padding: 0,
     border: 0,
-    objectFit: "cover",
-    transform: "scaleX(-1)",
+    objectFit: "fill", // the box already has the camera's shape
   };
 
   const warningStyle: CSSProperties = {
@@ -794,19 +893,88 @@ export default function HandTracker({
         style={{
           position: "relative",
           width: "100%",
-          aspectRatio: "4 / 3",
+          aspectRatio: videoAspect,
           overflow: "hidden",
           background: "#000",
           borderRadius: "12px",
         }}
       >
-        <video ref={videoRef} autoPlay muted playsInline style={videoStyle} />
+        {/* Hidden: only feeds the camera frames. The canvas shows the picture. */}
+        <video
+          ref={videoRef}
+          autoPlay
+          muted
+          playsInline
+          style={{ ...videoStyle, opacity: 0 }}
+        />
         <canvas ref={canvasRef} style={{ ...videoStyle, pointerEvents: "none" }} />
+
+        {notice && (
+          <div
+            role="status"
+            style={
+              notice === "on"
+                ? { ...warningStyle, background: "#16a34a", border: "2px solid #bbf7d0" }
+                : warningStyle
+            }
+          >
+            <strong style={{ display: "block", fontSize: 18 }}>
+              {notice === "on"
+                ? "Gesture Recognition Activated"
+                : "Gesture Recognition Deactivated"}
+            </strong>
+            <span>
+              {notice === "on"
+                ? "You can now perform a note. Do thumbs down to stop."
+                : "Do thumbs up to start again."}
+            </span>
+          </div>
+        )}
+
+        {/* Hand distance: only the number in meters and a sign when too far */}
+        {(() => {
+          let label = "";
+          let labelColor = "#22c55e";
+
+          if (handSize === null) {
+            label = rangeSign === "none" ? "Cannot detect hand" : "No hand";
+            labelColor = rangeSign === "none" ? "#ef4444" : "#94a3b8";
+          } else if (handSize < TOO_FAR_HAND_SIZE) {
+            label = "Too far, move closer";
+            labelColor = "#f59e0b";
+          }
+
+          return (
+            <div
+              aria-live="polite"
+              style={{
+                position: "absolute",
+                left: 12,
+                right: 12,
+                bottom: 8,
+                display: "flex",
+                justifyContent: "space-between",
+                color: "#fff",
+                fontSize: 12,
+                textShadow: "0 1px 3px rgba(0,0,0,0.9)",
+                pointerEvents: "none",
+                zIndex: 8,
+              }}
+            >
+              <span>
+                {handSize !== null
+                  ? `Distance: ${estimateMeters(handSize, DEFAULT_K).toFixed(1)} m`
+                  : ""}
+              </span>
+              <strong style={{ color: labelColor }}>{label}</strong>
+            </div>
+          );
+        })()}
 
         {showOffWarning && (
           <div role="alert" style={warningStyle}>
             <strong style={{ display: "block", fontSize: 18 }}>
-              ⚠ Recognition is OFF
+              Recognition is OFF
             </strong>
             <span>Do a thumbs up to start</span>
           </div>

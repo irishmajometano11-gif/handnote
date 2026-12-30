@@ -4,6 +4,9 @@ import type { NoteId } from "./notes";
 export type SongNote = { id: NoteId; octave: Octave; beats: number };
 export type Song = { title: string; tempo: number; lines: SongNote[][] };
 
+// Accuracy needed to pass a level
+export const PASS_ACCURACY = 80;
+
 // HandTracker stays quiet while this is true (the level plays the sound)
 export const trackerSound = { muted: false };
 
